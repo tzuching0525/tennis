@@ -10,7 +10,13 @@ from .classify import StrokeClass, classify_swing, shot_label
 from .config import AnalysisConfig
 from .pose import PoseSequence, clean_pose
 from .rating import ShotRating, rate_shot
-from .swing import SwingFeatures, compute_body_motion, detect_swings, extract_features
+from .swing import (
+    Orientation,
+    SwingFeatures,
+    compute_body_motion,
+    detect_swings,
+    extract_features,
+)
 
 
 @dataclass
@@ -52,7 +58,19 @@ class Shot:
         }
 
 
+@dataclass
+class Analysis:
+    shots: list[Shot]
+    orientation: Orientation
+    pose: PoseSequence  # after gap filling and smoothing
+
+
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
+    return analyze(seq, cfg).shots
+
+
+def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
+    """Shots plus what the display needs: the detected orientation and the cleaned pose."""
     cfg = cfg or AnalysisConfig()
     seq = clean_pose(seq, cfg.max_gap_s, cfg.smoothing_window_s)
     motion = compute_body_motion(seq, cfg)
@@ -74,7 +92,7 @@ def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[S
         previous_time = feats.contact_time_s
 
     _rate_by_motion(shots)
-    return shots
+    return Analysis(shots, motion.orientation, seq)
 
 
 def _group_key(shot: Shot) -> str:

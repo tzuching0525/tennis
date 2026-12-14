@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import sys
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -80,24 +80,43 @@ def _pick_player(
     return best if jump <= 3.0 * max(_torso_size(previous), 1.0) else None
 
 
+ProgressCallback = Callable[[int, int | None], None]
+
+
 def extract_pose(
     video_path: str | Path,
     model: str = "full",
     max_people: int = 2,
     max_frames: int | None = None,
     progress: bool = True,
+    target_fps: float | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> PoseSequence:
-    """Run MediaPipe pose on every frame and keep one player (the nearest one)."""
+    """Run MediaPipe pose on the frames and keep one player (the nearest one).
+
+    target_fps: process only every n-th frame so that roughly this rate is
+    left (a 60 fps phone video at target 30 takes half the time).
+    on_progress(frames_done, frames_total_or_None) is called every few frames.
+    """
     cv2, mp = _require_vision()
     from mediapipe.tasks.python import BaseOptions, vision
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Cannot open video: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    source_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    stride = 1
+    if target_fps and source_fps > 1.25 * target_fps:
+        stride = round(source_fps / target_fps)
+    fps = source_fps / stride
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None
+    if total:
+        total = -(-total // stride)
+        if max_frames is not None:
+            total = min(total, max_frames)
+    # Taken from the first frame: phone videos come out rotated, and the size
+    # OpenCV reports for them is the one before rotation.
+    width = height = 0
 
     options = vision.PoseLandmarkerOptions(
         base_options=BaseOptions(model_asset_buffer=load_model(model)),
@@ -115,6 +134,8 @@ def extract_pose(
             ok, frame = cap.read()
             if not ok:
                 break
+            if not width:
+                height, width = frame.shape[:2]
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect_for_video(image, int(round(i * 1000.0 / fps)))
@@ -139,6 +160,10 @@ def extract_pose(
             frames_kp.append(kp)
             frames_vis.append(vis)
             i += 1
+            for _ in range(stride - 1):
+                cap.grab()
+            if i % 10 == 0 and on_progress is not None:
+                on_progress(i, total)
             if progress and i % 30 == 0:
                 done = f"{i}/{total}" if total else str(i)
                 print(f"\r  pose: frame {done}", end="", file=sys.stderr, flush=True)

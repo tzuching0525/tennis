@@ -120,3 +120,49 @@ def classify_spin(f: SwingFeatures, cfg: AnalysisConfig) -> tuple[str, float]:
         return "topspin", min(_confidence(margin, 5.0), _confidence(lift, 10.0))
     margin = min(cfg.topspin_min_angle - angle, lift / 2.0)
     return "flat", _confidence(margin, 5.0)
+
+
+def explain_swing(f: SwingFeatures, cfg: AnalysisConfig) -> list[str]:
+    """The measurements behind classify_swing, one decision per line (Chinese, for the UI).
+
+    Heights and lengths are in torso lengths from the torso centre, up positive.
+    """
+    h = f.contact_height_max
+    if h >= cfg.overhead_min_height:
+        return [
+            f"擊球時手腕高度 {h:.2f} ≥ {cfg.overhead_min_height:g} → 過頭揮拍"
+            f"（前面停頓 {cfg.serve_min_gap_s:g} 秒以上算發球，否則算高壓）"
+        ]
+    steps = [f"擊球時手腕高度 {h:.2f} < {cfg.overhead_min_height:g} → 不是過頭揮拍"]
+    s = side_score(f)
+    side = "正拍" if s >= cfg.side_threshold else "反拍"
+    steps.append(f"正反拍分數 {s:+.2f}（≥ {cfg.side_threshold:+g} 是正拍）→ {side}")
+    if f.path_length <= cfg.volley_max_path:
+        steps.append(f"揮拍長度 {f.path_length:.2f} ≤ {cfg.volley_max_path:g} → 截擊（揮拍短）")
+        return steps
+    steps.append(f"揮拍長度 {f.path_length:.2f} > {cfg.volley_max_path:g} → 落地球")
+    lift = lift_score(f, cfg)
+    steps.append(
+        f"抬升分數 {lift:.0f} = 揮拍角度 {f.path_angle_deg:+.0f}° "
+        f"+ {cfg.slice_finish_weight:g} × 收拍高度 {f.y_end:+.2f}"
+    )
+    if lift < cfg.slice_max_lift:
+        steps.append(f"抬升分數 < {cfg.slice_max_lift:g} → 切削（由上往下、收拍低）")
+        return steps
+    steps.append(f"抬升分數 ≥ {cfg.slice_max_lift:g} → 不是切削")
+    spin, _ = classify_spin(f, cfg)
+    angle = f.path_angle_deg
+    if spin == "lob":
+        steps.append(
+            f"揮拍角度 {angle:.0f}° ≥ {cfg.lob_min_angle:g}° 且收拍高度 {f.y_end:.2f} "
+            f"≥ {cfg.lob_min_finish_height:g} → 高吊球（還沒用真實影片驗證）"
+        )
+    elif spin == "topspin":
+        steps.append(
+            f"揮拍角度 {angle:.0f}° ≥ {cfg.topspin_min_angle:g}° → 上旋（還沒用真實影片驗證）"
+        )
+    else:
+        steps.append(
+            f"揮拍角度 {angle:.0f}° < {cfg.topspin_min_angle:g}° → 平擊（還沒用真實影片驗證）"
+        )
+    return steps
