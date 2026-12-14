@@ -80,6 +80,92 @@ def _pick_player(
     return best if jump <= 3.0 * max(_torso_size(previous), 1.0) else None
 
 
+# The pose model shrinks the whole frame before looking for people, so a player
+# who fills only a small part of it (a court filmed from behind the baseline)
+# is found badly or not at all. Such a player is analysed on a square crop
+# around their last position instead, and found in the first place by
+# searching overlapping tiles.
+CROP_SCALE = 2.2  # crop side / player's size: room for the arms and for moving
+CROP_LIFT = 0.1  # the crop sits this much (of its side) higher: arms go up, not down
+CROP_MARGIN = 0.12  # move the crop once the player comes this close to its edge
+FULL_FRAME_SHARE = 0.75  # no crop when it would cover this much of the frame anyway
+CROP_TRACKING = True  # VIDEO mode on the crop (temporal smoothing); else one image at a time
+TILE_SHARE = 0.6  # search tiles, as a share of the frame's shorter side
+SEARCH_EVERY_S = 0.5  # how often to search the tiles while nobody is found
+
+Box = tuple[int, int, int]  # x0, y0, side: a square region of the frame
+Person = tuple[np.ndarray, np.ndarray]  # (33, 2) pixel coordinates, (33,) visibility
+
+
+def _extent(points: np.ndarray) -> tuple[float, float, float, float] | None:
+    ok = np.isfinite(points).all(axis=1)
+    if ok.sum() < 4:
+        return None
+    (x0, y0), (x1, y1) = points[ok].min(axis=0), points[ok].max(axis=0)
+    return float(x0), float(y0), float(x1), float(y1)
+
+
+def _crop_around(
+    points: np.ndarray, width: int, height: int, current: Box | None = None
+) -> Box | None:
+    """A square around the player, or None when the full frame does as well.
+
+    The current crop is kept while the player stays well inside it and about
+    the same size: a still crop lets the pose model smooth over time.
+    """
+    ext = _extent(points)
+    if ext is None:
+        return None
+    x0, y0, x1, y1 = ext
+    side = max(x1 - x0, y1 - y0, 1.0) * CROP_SCALE
+    if side >= FULL_FRAME_SHARE * min(width, height):
+        return None
+    side = max(side, 64.0)
+    if current is not None:
+        cx, cy, cs = current
+        m = CROP_MARGIN * cs
+        inside = cx + m <= x0 and x1 <= cx + cs - m and cy + m <= y0 and y1 <= cy + cs - m
+        if inside and 0.75 < side / cs < 1.33:
+            return current
+    centre_y = (y0 + y1) / 2 - CROP_LIFT * side
+    return round((x0 + x1 - side) / 2), round(centre_y - side / 2), round(side)
+
+
+def _search_tiles(width: int, height: int) -> list[Box]:
+    """Overlapping squares covering the frame."""
+    side = round(TILE_SHARE * min(width, height))
+
+    def starts(length: int) -> list[int]:
+        out = list(range(0, max(length - side, 0) + 1, max(side // 2, 1)))
+        if out[-1] < length - side:
+            out.append(length - side)
+        return out
+
+    return [(x, y, side) for y in starts(height) for x in starts(width)]
+
+
+def _cut(rgb: np.ndarray, box: Box) -> np.ndarray:
+    """The box's pixels, black where it reaches past the frame edge."""
+    x0, y0, side = box
+    h, w = rgb.shape[:2]
+    out = np.zeros((side, side, 3), dtype=rgb.dtype)
+    ax0, ay0, ax1, ay1 = max(x0, 0), max(y0, 0), min(x0 + side, w), min(y0 + side, h)
+    if ax1 > ax0 and ay1 > ay0:
+        out[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0] = rgb[ay0:ay1, ax0:ax1]
+    return out
+
+
+def _people(result, x0: float, y0: float, sx: float, sy: float) -> list[Person]:
+    """Detected people in frame pixels (the image was the region x0, y0, sx by sy)."""
+    return [
+        (
+            np.array([[x0 + lm.x * sx, y0 + lm.y * sy] for lm in person]),
+            np.array([lm.visibility or 0.0 for lm in person]),
+        )
+        for person in result.pose_landmarks
+    ]
+
+
 ProgressCallback = Callable[[int, int | None], None]
 
 
@@ -93,6 +179,8 @@ def extract_pose(
     on_progress: ProgressCallback | None = None,
 ) -> PoseSequence:
     """Run MediaPipe pose on the frames and keep one player (the nearest one).
+
+    A player who looks small in the frame is followed on a zoomed-in crop.
 
     target_fps: process only every n-th frame so that roughly this rate is
     left (a 60 fps phone video at target 30 takes half the time).
@@ -118,17 +206,39 @@ def extract_pose(
     # OpenCV reports for them is the one before rotation.
     width = height = 0
 
-    options = vision.PoseLandmarkerOptions(
-        base_options=BaseOptions(model_asset_buffer=load_model(model)),
-        running_mode=vision.RunningMode.VIDEO,
-        num_poses=max_people,
-    )
+    model_bytes = load_model(model)
+
+    def options(mode) -> vision.PoseLandmarkerOptions:
+        return vision.PoseLandmarkerOptions(
+            base_options=BaseOptions(model_asset_buffer=model_bytes),
+            running_mode=mode,
+            num_poses=max_people,
+        )
+
     frames_kp: list[np.ndarray] = []
     frames_vis: list[np.ndarray] = []
     previous: np.ndarray | None = None
     missed = 0
     forget_after = round(fps * 0.5)  # re-acquire the nearest player after this many misses
-    with vision.PoseLandmarker.create_from_options(options) as landmarker:
+    search_every = max(1, round(fps * SEARCH_EVERY_S))
+    crop: Box | None = None
+    crop_mode = vision.RunningMode.VIDEO if CROP_TRACKING else vision.RunningMode.IMAGE
+    with (
+        vision.PoseLandmarker.create_from_options(options(vision.RunningMode.VIDEO)) as tracker,
+        vision.PoseLandmarker.create_from_options(options(crop_mode)) as crop_tracker,
+        vision.PoseLandmarker.create_from_options(options(vision.RunningMode.IMAGE)) as finder,
+    ):
+
+        def in_box(rgb: np.ndarray, box: Box, timestamp_ms: int | None = None) -> list[Person]:
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=_cut(rgb, box))
+            if timestamp_ms is None:
+                result = finder.detect(image)
+            elif CROP_TRACKING:
+                result = crop_tracker.detect_for_video(image, timestamp_ms)
+            else:
+                result = crop_tracker.detect(image)
+            return _people(result, box[0], box[1], box[2], box[2])
+
         i = 0
         while max_frames is None or i < max_frames:
             ok, frame = cap.read()
@@ -137,22 +247,22 @@ def extract_pose(
             if not width:
                 height, width = frame.shape[:2]
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            result = landmarker.detect_for_video(image, int(round(i * 1000.0 / fps)))
+            timestamp_ms = int(round(i * 1000.0 / fps))
+            crop = _crop_around(previous, width, height, crop) if previous is not None else None
+            people = in_box(rgb, crop, timestamp_ms) if crop else []
+            if not people:
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = tracker.detect_for_video(image, timestamp_ms)
+                people = _people(result, 0, 0, width, height)
+            if not people and previous is None and i % search_every == 0:
+                for tile in _search_tiles(width, height):
+                    people += in_box(rgb, tile)
             kp = np.full((NUM_LANDMARKS, 2), np.nan)
             vis = np.zeros(NUM_LANDMARKS)
-            if result.pose_landmarks:
-                candidates = [
-                    (
-                        np.array([[lm.x * width, lm.y * height] for lm in person]),
-                        np.array([lm.visibility or 0.0 for lm in person]),
-                    )
-                    for person in result.pose_landmarks
-                ]
-                picked = _pick_player(candidates, previous)
-                if picked is not None:
-                    kp, vis = picked
-                    previous, missed = kp, 0
+            picked = _pick_player(people, previous) if people else None
+            if picked is not None:
+                kp, vis = picked
+                previous, missed = kp, 0
             if not np.isfinite(kp).all():
                 missed += 1
                 if missed > forget_after:
