@@ -464,7 +464,7 @@ def serve(
         ) from exc
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
-    print(f"網球擊球分析介面：{url}")
+    print(f"網球擊球分析介面：{url}　（瀏覽器沒有自動打開的話，手動開這個網址）")
     if lan:
         for address in lan_addresses():
             print(f"  手機（連同一個 Wi-Fi）打開：http://{address}:{port}/")
@@ -473,7 +473,9 @@ def serve(
         print("  想用手機打開的話，改用：tennis-ai ui --lan")
     if runs_dir is not None:
         print(f"  分析過的骨架資料存在 {runs_dir}（不想存就加 --no-save）")
-    print("按 Ctrl+C 結束。")
+    print()
+    print("伺服器執行中：用網頁的期間，這個視窗不要關。")
+    print("用完了再按 Ctrl+C（或直接關掉視窗）停止。", flush=True)
     if open_browser:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     try:
