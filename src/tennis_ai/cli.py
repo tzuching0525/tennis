@@ -49,6 +49,14 @@ def _config_from_args(args: argparse.Namespace) -> AnalysisConfig:
     return AnalysisConfig(handedness=args.hand, camera_view=args.view)
 
 
+def _print_orientation(seq, cfg: AnalysisConfig) -> None:
+    from .swing import detect_orientation
+
+    print(
+        detect_orientation(seq, cfg).describe() + "（正反拍顛倒的話，改用 --hand / --view 指定）\n"
+    )
+
+
 def _write_json(path: str | None, shots: list[Shot], meta: dict) -> None:
     if not path:
         return
@@ -71,14 +79,22 @@ def cmd_demo(args: argparse.Namespace) -> None:
     from .evaluation import TruthShot, evaluate
     from .synthetic import DEMO_RALLY, make_rally
 
-    cfg = _config_from_args(args)
-    seq, times = make_rally(DEMO_RALLY, cfg, fps=args.fps, noise_px=args.noise, seed=args.seed)
+    seq, times = make_rally(
+        DEMO_RALLY,
+        handedness=args.hand,
+        camera_view=args.view,
+        fps=args.fps,
+        noise_px=args.noise,
+        seed=args.seed,
+    )
     print(
         f"合成資料：{len(DEMO_RALLY)} 拍，{seq.duration_s:.1f} 秒，"
         f"{args.fps:g} fps，骨架雜訊 {args.noise:g} px\n"
     )
     if args.save_pose:
         seq.save(args.save_pose)
+    # Analyse as a real video would be: hand given, camera position detected.
+    cfg = AnalysisConfig(handedness=args.hand, camera_view="auto")
     shots = analyze_pose(seq, cfg)
     print_shots(shots)
     truth = [TruthShot(t, *spec.truth) for t, spec in zip(times, DEMO_RALLY, strict=True)]
@@ -96,6 +112,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     if args.save_pose:
         seq.save(args.save_pose)
         print(f"骨架資料已存到 {args.save_pose}（之後可用 analyze-pose 快速重跑）")
+    _print_orientation(seq, cfg)
     shots = analyze_pose(seq, cfg)
     print_shots(shots)
     _maybe_evaluate(args.labels, shots)
@@ -109,7 +126,9 @@ def cmd_analyze_pose(args: argparse.Namespace) -> None:
     from .pose import PoseSequence
 
     seq = PoseSequence.load(args.pose)
-    shots = analyze_pose(seq, _config_from_args(args))
+    cfg = _config_from_args(args)
+    _print_orientation(seq, cfg)
+    shots = analyze_pose(seq, cfg)
     print_shots(shots)
     _maybe_evaluate(args.labels, shots)
     _write_json(args.json, shots, {"source": str(args.pose), "fps": seq.fps})
@@ -172,16 +191,22 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_player_args(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--hand", choices=["right", "left"], default="right", help="慣用手")
+        sp.add_argument(
+            "--hand",
+            choices=["right", "left", "auto"],
+            default="right",
+            help="持拍手；auto = 揮得最快的那隻手",
+        )
         sp.add_argument(
             "--view",
-            choices=["behind", "front"],
-            default="behind",
-            help="behind: 相機在球員身後；front: 相機面對球員",
+            choices=["auto", "behind", "front"],
+            default="auto",
+            help="auto: 自動判斷（預設）；behind: 相機在球員身後；front: 相機面對球員",
         )
 
     sp = sub.add_parser("demo", help="用合成資料跑一次完整流程")
-    add_player_args(sp)
+    sp.add_argument("--hand", choices=["right", "left"], default="right", help="模擬球員的慣用手")
+    sp.add_argument("--view", choices=["behind", "front"], default="behind", help="模擬的相機位置")
     sp.add_argument("--fps", type=float, default=30.0)
     sp.add_argument("--noise", type=float, default=1.5, help="骨架位置雜訊 (px)")
     sp.add_argument("--seed", type=int, default=0)

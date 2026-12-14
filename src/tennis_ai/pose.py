@@ -139,7 +139,8 @@ def clean_pose(
 ) -> PoseSequence:
     """Fill short detection gaps and smooth jitter."""
     max_gap = max(1, round(max_gap_s * seq.fps))
-    window = max(5, round(smoothing_window_s * seq.fps))
+    # At low frame rates (e.g. 18 fps) a swing is only a few frames: smooth less.
+    window = max(3, round(smoothing_window_s * seq.fps))
     if window % 2 == 0:
         window += 1
     kp = seq.keypoints.copy()

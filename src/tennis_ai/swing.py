@@ -23,9 +23,21 @@ from .config import AnalysisConfig
 from .pose import PoseSequence
 
 
+@dataclass(frozen=True)
+class Orientation:
+    racket_arm: str  # "right" or "left", as the pose model labels the arms
+    forehand_sign: int  # +1 if the forehand side is on the image right, else -1
+
+    def describe(self) -> str:
+        arm = "右手" if self.racket_arm == "right" else "左手"
+        side = "右" if self.forehand_sign > 0 else "左"
+        return f"持拍手：骨架標記的{arm}；正手側在畫面{side}邊"
+
+
 @dataclass
 class BodyMotion:
     fps: float
+    orientation: Orientation
     center: np.ndarray  # (T, 2) torso centre, image pixels
     scale: np.ndarray  # (T,) torso length, pixels
     dominant: np.ndarray  # (T, 2) dominant wrist in the body frame
@@ -55,7 +67,7 @@ class SwingFeatures:
     y_contact: float
     y_end: float
     y_low_before: float  # lowest wrist point between start and contact
-    contact_height_max: float  # highest wrist point around contact
+    contact_height_max: float  # highest wrist point around peak speed
     path_angle_deg: float  # >0 low-to-high swing, <0 high-to-low
     contact_angle_deg: float  # direction of wrist motion at contact
     follow_angle_deg: float  # from the low point to the finish
@@ -78,31 +90,69 @@ def _rolling_nanmedian(x: np.ndarray, window: int) -> np.ndarray:
         return np.nanmedian(windows, axis=1)
 
 
-def compute_body_motion(seq: PoseSequence, cfg: AnalysisConfig) -> BodyMotion:
+def _speed(p: np.ndarray, fps: float) -> np.ndarray:
+    if len(p) < 2:
+        return np.zeros(len(p))
+    return np.linalg.norm(np.gradient(p, axis=0), axis=1) * fps
+
+
+def _torso_frame(seq: PoseSequence) -> tuple[np.ndarray, np.ndarray]:
     ls, rs = seq.joint("left_shoulder"), seq.joint("right_shoulder")
     lh, rh = seq.joint("left_hip"), seq.joint("right_hip")
     center = (ls + rs + lh + rh) / 4.0
     torso = np.linalg.norm((ls + rs) / 2.0 - (lh + rh) / 2.0, axis=1)
-    scale = _rolling_nanmedian(torso, round(seq.fps))
+    return center, _rolling_nanmedian(torso, round(seq.fps))
 
-    if cfg.handedness == "right":
-        dom_px, oth_px = seq.joint("right_wrist"), seq.joint("left_wrist")
+
+def detect_orientation(seq: PoseSequence, cfg: AnalysisConfig) -> Orientation:
+    """Resolve the racket arm and the image side of the forehand from config or data."""
+    center, scale = _torso_frame(seq)
+    if cfg.handedness == "auto":
+        effort = {}
+        for arm in ("right", "left"):
+            rel = (seq.joint(f"{arm}_wrist") - center) / scale[:, None]
+            speed = _speed(rel, seq.fps)
+            effort[arm] = float(np.nanpercentile(speed, 95)) if np.isfinite(speed).any() else 0.0
+        arm = max(effort, key=effort.__getitem__)
     else:
-        dom_px, oth_px = seq.joint("left_wrist"), seq.joint("right_wrist")
+        arm = cfg.handedness
+    other = "left" if arm == "right" else "right"
 
-    flip = np.array([cfg.forehand_sign, -1.0])
+    if cfg.camera_view == "auto":
+        # The forehand side is the side of the racket arm's shoulder, whatever the
+        # camera position, and even if the video is mirrored.
+        dx = seq.joint(f"{arm}_shoulder")[:, 0] - seq.joint(f"{other}_shoulder")[:, 0]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            median = float(np.nanmedian(dx))
+        sign = -1 if np.isfinite(median) and median < 0 else 1
+    else:
+        # A person's right side is on the image right when seen from behind.
+        sign = (1 if arm == "right" else -1) * (1 if cfg.camera_view == "behind" else -1)
+    return Orientation(arm, sign)
+
+
+def compute_body_motion(seq: PoseSequence, cfg: AnalysisConfig) -> BodyMotion:
+    center, scale = _torso_frame(seq)
+    orient = detect_orientation(seq, cfg)
+    other_arm = "left" if orient.racket_arm == "right" else "right"
+    flip = np.array([orient.forehand_sign, -1.0])
 
     def to_body(p: np.ndarray) -> np.ndarray:
         return (p - center) / scale[:, None] * flip
 
-    dominant, other = to_body(dom_px), to_body(oth_px)
-
-    def speed(p: np.ndarray) -> np.ndarray:
-        if len(p) < 2:
-            return np.zeros(len(p))
-        return np.linalg.norm(np.gradient(p, axis=0), axis=1) * seq.fps
-
-    return BodyMotion(seq.fps, center, scale, dominant, other, speed(dominant), speed(other))
+    dominant = to_body(seq.joint(f"{orient.racket_arm}_wrist"))
+    other = to_body(seq.joint(f"{other_arm}_wrist"))
+    return BodyMotion(
+        seq.fps,
+        orient,
+        center,
+        scale,
+        dominant,
+        other,
+        _speed(dominant, seq.fps),
+        _speed(other, seq.fps),
+    )
 
 
 def _direction_at(motion: BodyMotion, p: int) -> np.ndarray:
@@ -205,6 +255,8 @@ def extract_features(motion: BodyMotion, contact: int, cfg: AnalysisConfig) -> S
 
     k = max(1, round(cfg.contact_window_s * fps))
     a, b = max(start, contact - k), min(end, contact + k)
+    # Mostly before the speed peak (a serve's peak speed can come just after
+    # contact), plus a little after: at low frame rates contact can fall later.
     lookback = max(k, round(cfg.overhead_lookback_s * fps))
     window = wrist[max(0, contact - lookback) : min(n, contact + k + 1)]
 

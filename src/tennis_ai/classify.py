@@ -2,14 +2,18 @@
 
 Decisions, in order:
 
-1. Contact height: wrist well above the head  -> overhead (a serve if it
-   follows a pause; the pipeline decides that from rally context).
+1. Contact height: wrist above the head around peak speed -> overhead
+   (a serve if it follows a pause; the pipeline decides that from context).
 2. Side: where the swing starts and which way it travels across the body
    -> forehand / backhand.
 3. Swing length: a short, compact swing -> volley.
-4. Vertical swing path, for groundstrokes:
-   steep low-to-high + high finish -> lob, low-to-high -> topspin,
-   high-to-low -> slice, otherwise flat.
+4. For groundstrokes, "lift" = swing path angle + weighted finish height:
+   low lift (high-to-low swing and/or low finish) -> slice; otherwise a drive:
+   very steep with a high finish -> lob, steep -> topspin, else flat.
+
+Accuracy on held-out THETIS players is in README.md. Flat vs topspin is the
+weakest call: the same low-to-high swing can produce either, so a reliable
+split needs the ball's flight.
 
 Every decision also gets a 0.5..1 confidence from how far the measurement is
 from the threshold it was compared with.
@@ -82,7 +86,7 @@ def classify_swing(f: SwingFeatures, cfg: AnalysisConfig) -> StrokeClass:
         conf = _confidence(f.contact_height_max - cfg.overhead_min_height, 0.15)
         return StrokeClass("overhead", None, None, conf)
 
-    s = side_score(f)
+    s = side_score(f) - cfg.side_threshold
     side = "forehand" if s >= 0 else "backhand"
     side_conf = _confidence(s, 0.4)
 
@@ -90,23 +94,29 @@ def classify_swing(f: SwingFeatures, cfg: AnalysisConfig) -> StrokeClass:
         conf = min(side_conf, _confidence(cfg.volley_max_path - f.path_length, 0.2))
         return StrokeClass("volley", side, None, conf)
 
+    spin, spin_conf = classify_spin(f, cfg)
+    return StrokeClass("groundstroke", side, spin, min(side_conf, spin_conf))
+
+
+def lift_score(f: SwingFeatures, cfg: AnalysisConfig) -> float:
+    """High for low-to-high swings that finish high; low for slices."""
+    return f.path_angle_deg + cfg.slice_finish_weight * f.y_end
+
+
+def classify_spin(f: SwingFeatures, cfg: AnalysisConfig) -> tuple[str, float]:
+    lift = lift_score(f, cfg) - cfg.slice_max_lift
+    if lift < 0:
+        return "slice", _confidence(lift, 10.0)
     angle = f.path_angle_deg
     if angle >= cfg.lob_min_angle and f.y_end >= cfg.lob_min_finish_height:
-        spin = "lob"
         margin = min(angle - cfg.lob_min_angle, 10.0 * (f.y_end - cfg.lob_min_finish_height))
-    elif angle >= cfg.topspin_min_angle:
-        spin = "topspin"
+        return "lob", _confidence(margin, 5.0)
+    if angle >= cfg.topspin_min_angle:
         margin = angle - cfg.topspin_min_angle
         if angle >= cfg.lob_min_angle:  # steep, but the finish was not high enough for a lob
             margin = min(margin, 10.0 * (cfg.lob_min_finish_height - f.y_end))
         else:
             margin = min(margin, cfg.lob_min_angle - angle)
-    elif angle <= cfg.slice_max_angle:
-        spin = "slice"
-        margin = cfg.slice_max_angle - angle
-    else:
-        spin = "flat"
-        margin = min(angle - cfg.slice_max_angle, cfg.topspin_min_angle - angle)
-
-    spin_conf = _confidence(margin, 5.0)
-    return StrokeClass("groundstroke", side, spin, min(side_conf, spin_conf))
+        return "topspin", min(_confidence(margin, 5.0), _confidence(lift, 10.0))
+    margin = min(cfg.topspin_min_angle - angle, lift / 2.0)
+    return "flat", _confidence(margin, 5.0)

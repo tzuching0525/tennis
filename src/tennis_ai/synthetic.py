@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
-from .config import AnalysisConfig
 from .pose import LANDMARKS, NUM_LANDMARKS, PoseSequence
 
 Keyframes = list[tuple[float, float, float]]  # (t, x, y)
@@ -22,21 +21,23 @@ READY = (0.3, -0.2)
 OTHER_READY = (-0.15, -0.15)
 
 _GROUNDSTROKES: dict[str, Keyframes] = {
+    # Real drives (THETIS) finish around shoulder height or higher; topspin
+    # swings rise more steeply than flat ones.
     "topspin": [
         (-0.60, 1.10, 0.10),
-        (-0.20, 1.00, -0.80),
-        (0.00, 0.50, -0.35),
-        (0.12, -0.10, 0.40),
-        (0.30, -0.60, 1.00),
-        (0.50, -0.65, 1.00),
+        (-0.20, 1.00, -0.85),
+        (0.00, 0.55, -0.35),
+        (0.12, 0.05, 0.50),
+        (0.30, -0.40, 1.15),
+        (0.50, -0.45, 1.15),
     ],
     "flat": [
         (-0.60, 1.10, 0.10),
         (-0.20, 1.00, -0.35),
-        (0.00, 0.50, -0.30),
-        (0.12, -0.20, -0.15),
-        (0.30, -0.80, 0.05),
-        (0.50, -0.85, 0.05),
+        (0.00, 0.50, -0.25),
+        (0.12, -0.20, 0.05),
+        (0.30, -0.80, 0.50),
+        (0.50, -0.85, 0.50),
     ],
     "slice": [
         (-0.60, 1.00, 0.70),
@@ -138,28 +139,38 @@ def _track(keys: Keyframes, times: np.ndarray) -> np.ndarray:
 
 def make_rally(
     swings: list[SwingSpec],
-    cfg: AnalysisConfig | None = None,
+    handedness: str = "right",
+    camera_view: str = "behind",
     fps: float = 30.0,
     interval_s: float = 2.6,
     lead_in_s: float = 2.0,
+    serve_pause_s: float = 4.0,
     noise_px: float = 1.5,
     torso_px: float = 90.0,
     drift_px_per_s: float = 25.0,
+    mirrored: bool = False,
     seed: int = 0,
 ) -> tuple[PoseSequence, list[float]]:
     """Build a pose sequence containing the given swings.
 
+    handedness: "right" / "left"; camera_view: "behind" / "front".
+    mirrored: flip the image left-right, as some cameras (e.g. Kinect) do. The
+    pose model then sees a mirror-image player and labels the arms accordingly.
     Returns the sequence and the contact time (seconds) of each swing.
     A serve gets an extra pause before it, as in a real point.
     """
-    cfg = cfg or AnalysisConfig()
+    if handedness not in ("right", "left") or camera_view not in ("behind", "front"):
+        raise ValueError("synthetic data needs an explicit handedness and camera view")
     rng = np.random.default_rng(seed)
+    # A person's own right side is on the image right when seen from behind.
+    view_sign = 1 if camera_view == "behind" else -1
+    forehand_sign = (1 if handedness == "right" else -1) * view_sign
 
     contact_times: list[float] = []
     t = lead_in_s
     for i, spec in enumerate(swings):
         if spec.stroke == "serve" and i > 0:
-            t += cfg.serve_min_gap_s
+            t += serve_pause_s
         contact_times.append(t)
         t += interval_s
     duration = t + 1.0
@@ -184,10 +195,10 @@ def make_rally(
 
     def body_point(x_right: float, y_up: float) -> np.ndarray:
         """A fixed body point, x towards the player's own right side."""
-        return center + np.array([x_right * cfg.view_sign, -y_up]) * torso_px
+        return center + np.array([x_right * view_sign, -y_up]) * torso_px
 
     def wrist_px(body: np.ndarray) -> np.ndarray:
-        return center + body * np.array([cfg.forehand_sign, -1.0]) * torso_px
+        return center + body * np.array([forehand_sign, -1.0]) * torso_px
 
     kp = np.full((n, NUM_LANDMARKS, 2), np.nan)
     fixed = {
@@ -204,7 +215,7 @@ def make_rally(
     for name, (xr, yu) in fixed.items():
         kp[:, LANDMARKS[name]] = body_point(xr, yu)
 
-    dom_name, oth_name = ("right", "left") if cfg.handedness == "right" else ("left", "right")
+    dom_name, oth_name = ("right", "left") if handedness == "right" else ("left", "right")
     dom_px, oth_px = wrist_px(dom_body), wrist_px(oth_body)
     kp[:, LANDMARKS[f"{dom_name}_wrist"]] = dom_px
     kp[:, LANDMARKS[f"{oth_name}_wrist"]] = oth_px
@@ -213,7 +224,19 @@ def make_rally(
 
     used = list(LANDMARKS.values())
     kp[:, used] += rng.normal(0.0, noise_px, size=(n, len(used), 2))
-    return PoseSequence(kp, fps, 1280, 720), contact_times
+    width = 1280
+    if mirrored:
+        # The image is flipped, and the pose model names the arms by how they look.
+        kp[..., 0] = width - kp[..., 0]
+        for a, b in _LEFT_RIGHT_PAIRS:
+            kp[:, [a, b]] = kp[:, [b, a]]
+    return PoseSequence(kp, fps, width, 720), contact_times
+
+
+_LEFT_RIGHT_PAIRS = [
+    (LANDMARKS[f"left_{part}"], LANDMARKS[f"right_{part}"])
+    for part in ("shoulder", "elbow", "wrist", "hip", "knee", "ankle")
+]
 
 
 DEMO_RALLY: list[SwingSpec] = [
