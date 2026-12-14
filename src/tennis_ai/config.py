@@ -17,6 +17,7 @@ from typing import Literal
 
 Handedness = Literal["right", "left", "auto"]
 CameraView = Literal["auto", "behind", "front"]
+ViewCorrection = Literal["auto", "on", "off"]
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,13 @@ class AnalysisConfig:
     #         camera position and for mirrored video.
     # "behind": camera behind the player. "front": camera faces the player.
     camera_view: CameraView = "auto"
+
+    # Turn the 3D skeleton to a level view square to the player's stance before
+    # analysing (see view.py). "auto": only when the camera is well off that
+    # view. Needs MediaPipe's 3D landmarks; poses without them are left as they are.
+    view_correction: ViewCorrection = "auto"
+    view_min_side_on_deg: float = 20.0
+    view_min_elev_deg: float = 15.0
 
     # --- Pose clean-up ------------------------------------------------------
     max_gap_s: float = 0.25  # interpolate missing keypoints over gaps up to this long

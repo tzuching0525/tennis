@@ -300,7 +300,8 @@ function renderSummary() {
     chip.textContent = `${label} ×${n}`;
     box.append(chip);
   }
-  $('count').textContent = `AI 抓到 ${state.result.shots.length} 拍`;
+  $('count').textContent = `AI 抓到 ${state.result.shots.length} 拍`
+    + (state.result.view ? `（${state.result.view}）` : '');
 }
 
 function cell(tr, text, className) {
@@ -333,6 +334,8 @@ function renderTable() {
     } else {
       cell(tr, '');
     }
+    const speed = shot && shot.ball_speed_kmh != null ? `${Math.round(shot.ball_speed_kmh)}` : '';
+    cell(tr, speed);
     const score = shot && shot.rating && shot.rating.score != null ? Math.round(shot.rating.score) : '';
     cell(tr, String(score));
 

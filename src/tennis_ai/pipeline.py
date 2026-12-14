@@ -17,6 +17,8 @@ from .swing import (
     detect_swings,
     extract_features,
 )
+from .swing_speed import ball_speed_kmh, wrist_speed_ms
+from .view import View, estimate_view, needs_correction, standard_view
 
 
 @dataclass
@@ -29,6 +31,9 @@ class Shot:
     features: SwingFeatures
     rating: ShotRating | None = None
     extras: dict = field(default_factory=dict)
+    # Estimated from the swing (swing_speed.py), not measured on the ball.
+    swing_speed_ms: float | None = None
+    ball_speed_kmh: float | None = None
 
     @property
     def time_s(self) -> float:
@@ -53,16 +58,24 @@ class Shot:
             "label_en": self.label("en"),
             "confidence": round(self.confidence, 3),
             "rating": self.rating.to_dict() if self.rating else None,
+            "swing_speed_ms": _round(self.swing_speed_ms, 2),
+            "ball_speed_kmh": _round(self.ball_speed_kmh, 0),
             "features": self.features.to_dict(),
             **self.extras,
         }
+
+
+def _round(x: float | None, digits: int) -> float | None:
+    return None if x is None else round(x, digits)
 
 
 @dataclass
 class Analysis:
     shots: list[Shot]
     orientation: Orientation
-    pose: PoseSequence  # after gap filling and smoothing
+    pose: PoseSequence  # as filmed, after gap filling and smoothing: for drawing
+    view: View | None = None  # camera angle, when the pose has 3D landmarks
+    view_corrected: bool = False  # analysed as seen square to the player's stance
 
 
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
@@ -72,7 +85,16 @@ def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[S
 def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
     """Shots plus what the display needs: the detected orientation and the cleaned pose."""
     cfg = cfg or AnalysisConfig()
-    seq = clean_pose(seq, cfg.max_gap_s, cfg.smoothing_window_s)
+    view = estimate_view(seq.world) if cfg.view_correction != "off" else None
+    corrected = view is not None and (
+        cfg.view_correction == "on"
+        or needs_correction(view, cfg.view_min_side_on_deg, cfg.view_min_elev_deg)
+    )
+    shown = clean_pose(seq, cfg.max_gap_s, cfg.smoothing_window_s)
+    if corrected:
+        seq = clean_pose(standard_view(seq, view), cfg.max_gap_s, cfg.smoothing_window_s)
+    else:
+        seq = shown
     motion = compute_body_motion(seq, cfg)
 
     shots: list[Shot] = []
@@ -88,11 +110,14 @@ def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
             previous_time is None or feats.contact_time_s - previous_time >= cfg.serve_min_gap_s
         ):
             stroke = "serve"
-        shots.append(Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats))
+        shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
+        shot.swing_speed_ms = wrist_speed_ms(seq, motion.orientation, feats, cfg)
+        shot.ball_speed_kmh = ball_speed_kmh(stroke, shot.swing_speed_ms)
+        shots.append(shot)
         previous_time = feats.contact_time_s
 
     _rate_by_motion(shots)
-    return Analysis(shots, motion.orientation, seq)
+    return Analysis(shots, motion.orientation, shown, view, corrected)
 
 
 def _group_key(shot: Shot) -> str:

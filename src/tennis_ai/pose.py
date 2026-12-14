@@ -49,6 +49,8 @@ class PoseSequence:
 
     keypoints: (T, 33, 2) image pixels, x to the right and y downwards.
                Missing detections are NaN.
+    world: (T, 33, 3) MediaPipe's 3D estimate in metres, hips at the origin,
+           axes as the camera's (x right, y down, z away from the camera).
     """
 
     keypoints: np.ndarray
@@ -56,6 +58,7 @@ class PoseSequence:
     width: int
     height: int
     visibility: np.ndarray | None = None  # (T, 33), 0..1
+    world: np.ndarray | None = None  # (T, 33, 3) metres
 
     def __post_init__(self) -> None:
         self.keypoints = np.asarray(self.keypoints, dtype=np.float64)
@@ -67,6 +70,10 @@ class PoseSequence:
             raise ValueError("fps must be positive")
         if self.visibility is not None:
             self.visibility = np.asarray(self.visibility, dtype=np.float64)
+        if self.world is not None:
+            self.world = np.asarray(self.world, dtype=np.float64)
+            if self.world.shape != (self.keypoints.shape[0], NUM_LANDMARKS, 3):
+                raise ValueError(f"world must be (T, {NUM_LANDMARKS}, 3), got {self.world.shape}")
 
     @property
     def num_frames(self) -> int:
@@ -85,6 +92,7 @@ class PoseSequence:
             path,
             keypoints=self.keypoints,
             visibility=self.visibility if self.visibility is not None else np.empty(0),
+            world=self.world if self.world is not None else np.empty(0),
             fps=self.fps,
             width=self.width,
             height=self.height,
@@ -94,12 +102,14 @@ class PoseSequence:
     def load(cls, path: str | Path) -> PoseSequence:
         with np.load(path) as data:
             vis = data["visibility"]
+            world = data["world"] if "world" in data else np.empty(0)
             return cls(
                 keypoints=data["keypoints"],
                 fps=float(data["fps"]),
                 width=int(data["width"]),
                 height=int(data["height"]),
                 visibility=vis if vis.size else None,
+                world=world if world.size else None,
             )
 
 
@@ -147,4 +157,10 @@ def clean_pose(
     for j in range(NUM_LANDMARKS):
         for c in range(2):
             kp[:, j, c] = smooth_valid_runs(fill_gaps(kp[:, j, c], max_gap), window)
-    return PoseSequence(kp, seq.fps, seq.width, seq.height, seq.visibility)
+    world = None
+    if seq.world is not None:
+        world = seq.world.copy()
+        for j in LANDMARKS.values():  # only the analysed joints
+            for c in range(3):
+                world[:, j, c] = smooth_valid_runs(fill_gaps(world[:, j, c], max_gap), window)
+    return PoseSequence(kp, seq.fps, seq.width, seq.height, seq.visibility, world)

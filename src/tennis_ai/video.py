@@ -64,7 +64,7 @@ _TORSO = [11, 12, 23, 24]
 
 
 def _pick_player(
-    candidates: list[tuple[np.ndarray, np.ndarray]], previous: np.ndarray | None
+    candidates: list[Person], previous: np.ndarray | None
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Choose the tracked player.
 
@@ -94,7 +94,8 @@ TILE_SHARE = 0.6  # search tiles, as a share of the frame's shorter side
 SEARCH_EVERY_S = 0.5  # how often to search the tiles while nobody is found
 
 Box = tuple[int, int, int]  # x0, y0, side: a square region of the frame
-Person = tuple[np.ndarray, np.ndarray]  # (33, 2) pixel coordinates, (33,) visibility
+# (33, 2) pixel coordinates, (33,) visibility, (33, 3) 3D landmarks in metres
+Person = tuple[np.ndarray, np.ndarray, np.ndarray]
 
 
 def _extent(points: np.ndarray) -> tuple[float, float, float, float] | None:
@@ -157,12 +158,16 @@ def _cut(rgb: np.ndarray, box: Box) -> np.ndarray:
 
 def _people(result, x0: float, y0: float, sx: float, sy: float) -> list[Person]:
     """Detected people in frame pixels (the image was the region x0, y0, sx by sy)."""
+    worlds = result.pose_world_landmarks or []
     return [
         (
             np.array([[x0 + lm.x * sx, y0 + lm.y * sy] for lm in person]),
             np.array([lm.visibility or 0.0 for lm in person]),
+            np.array([[lm.x, lm.y, lm.z] for lm in worlds[k]])
+            if k < len(worlds)
+            else np.full((NUM_LANDMARKS, 3), np.nan),
         )
-        for person in result.pose_landmarks
+        for k, person in enumerate(result.pose_landmarks)
     ]
 
 
@@ -217,6 +222,7 @@ def extract_pose(
 
     frames_kp: list[np.ndarray] = []
     frames_vis: list[np.ndarray] = []
+    frames_world: list[np.ndarray] = []
     previous: np.ndarray | None = None
     missed = 0
     forget_after = round(fps * 0.5)  # re-acquire the nearest player after this many misses
@@ -259,9 +265,10 @@ def extract_pose(
                     people += in_box(rgb, tile)
             kp = np.full((NUM_LANDMARKS, 2), np.nan)
             vis = np.zeros(NUM_LANDMARKS)
+            world = np.full((NUM_LANDMARKS, 3), np.nan)
             picked = _pick_player(people, previous) if people else None
             if picked is not None:
-                kp, vis = picked
+                kp, vis, world = picked
                 previous, missed = kp, 0
             if not np.isfinite(kp).all():
                 missed += 1
@@ -269,6 +276,7 @@ def extract_pose(
                     previous = None
             frames_kp.append(kp)
             frames_vis.append(vis)
+            frames_world.append(world)
             i += 1
             for _ in range(stride - 1):
                 cap.grab()
@@ -282,7 +290,9 @@ def extract_pose(
         print(file=sys.stderr)
     if not frames_kp:
         raise ValueError(f"No frames could be read from {video_path}")
-    return PoseSequence(np.stack(frames_kp), fps, width, height, np.stack(frames_vis))
+    return PoseSequence(
+        np.stack(frames_kp), fps, width, height, np.stack(frames_vis), np.stack(frames_world)
+    )
 
 
 def write_annotated_video(

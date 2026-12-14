@@ -123,6 +123,9 @@ def build_result(
         "num_frames": seq.num_frames,
         "duration_s": seq.duration_s,
         "orientation": orient.describe(),
+        "view": None
+        if result.view is None
+        else result.view.describe() + ("，已自動校正視角" if result.view_corrected else ""),
         "racket_arm": orient.racket_arm,  # as the pose model labels it (mirrored video swaps it)
         "forehand_side": "right" if orient.forehand_sign > 0 else "left",  # side of the image
         "edges": [[JOINTS.index(a), JOINTS.index(b)] for a, b in SKELETON_EDGES],
