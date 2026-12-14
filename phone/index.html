@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="網球分析">
+<meta name="theme-color" content="#14532d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css">
+<title>網球分析</title>
+</head>
+<body>
+<header class="top">
+  <h1>網球分析</h1>
+  <span class="pill" id="engine-pill" hidden></span>
+</header>
+
+<main>
+  <!-- Live: the camera and a running list of shots. -->
+  <section class="tab" id="tab-live">
+    <div class="stage" id="live-stage">
+      <video id="camera" playsinline muted autoplay></video>
+      <canvas id="live-overlay"></canvas>
+      <div class="banner" id="live-banner" hidden></div>
+      <div class="status-pill" id="live-status"></div>
+    </div>
+    <div class="row">
+      <button class="primary big" id="live-start">開始即時分析</button>
+      <button class="danger big" id="live-stop" hidden>結束</button>
+    </div>
+    <div class="error" id="live-error" hidden></div>
+    <p class="tip" id="live-tip">
+      手機橫放、固定好（三腳架或夾在圍網上），讓你的全身都在畫面裡。後方、前方、斜角或側面都可以，
+      高處往下拍也會自動校正視角。第一次使用要下載約 20 MB 的模型，之後可離線使用。
+    </p>
+    <div class="card" id="live-summary" hidden></div>
+    <ol class="shot-list" id="live-shots"></ol>
+  </section>
+
+  <!-- A video from the photo library. -->
+  <section class="tab" id="tab-video" hidden>
+    <label class="file-pick">
+      <input type="file" id="video-file" accept="video/*">
+      🎬 選擇影片（相簿或現場拍攝）
+    </label>
+    <div class="card" id="video-progress" hidden>
+      <div id="video-progress-text">分析中…</div>
+      <progress id="video-bar" max="1" value="0"></progress>
+      <p class="tip">分析時影片會以慢速播放，請停留在這個畫面。</p>
+    </div>
+    <div class="error" id="video-error" hidden></div>
+    <div class="stage" id="video-stage" hidden>
+      <video id="player" playsinline muted></video>
+      <canvas id="video-overlay"></canvas>
+      <div class="banner" id="video-banner" hidden></div>
+    </div>
+    <div id="video-results" hidden>
+      <div class="row">
+        <button id="video-play">▶ 播放</button>
+        <select id="video-rate" aria-label="播放速度">
+          <option value="1">1×</option>
+          <option value="0.5">0.5×</option>
+          <option value="0.25">0.25×</option>
+        </select>
+        <span class="tip" id="video-clock"></span>
+      </div>
+      <div class="card" id="video-summary"></div>
+      <ol class="shot-list" id="video-shots"></ol>
+      <div class="row">
+        <button id="video-csv">下載 CSV</button>
+        <button id="video-json">下載 JSON</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scoreboard. -->
+  <section class="tab" id="tab-score" hidden>
+    <div class="card">
+      <table class="board">
+        <thead><tr id="score-head"></tr></thead>
+        <tbody id="score-body"></tbody>
+      </table>
+      <p class="tip" id="score-text"></p>
+    </div>
+    <div class="row point-buttons">
+      <button class="primary" id="pt-a">A 得分</button>
+      <button class="primary" id="pt-b">B 得分</button>
+    </div>
+    <div class="row">
+      <button id="score-undo">↶ 復原</button>
+      <button id="score-reset">新比賽</button>
+    </div>
+    <div class="card">
+      <h2>比賽設定（新比賽時套用）</h2>
+      <div class="field"><label for="name-a">選手 A</label><input type="text" id="name-a" maxlength="20" value="我"></div>
+      <div class="field"><label for="name-b">選手 B</label><input type="text" id="name-b" maxlength="20" value="對手"></div>
+      <div class="field"><label for="best-of">盤數</label>
+        <select id="best-of"><option value="1">一盤</option><option value="3" selected>三盤兩勝</option><option value="5">五盤三勝</option></select></div>
+      <div class="field"><label for="final-set">決勝盤</label>
+        <select id="final-set"><option value="tiebreak">搶七</option><option value="match_tiebreak">搶十</option><option value="advantage">長盤</option></select></div>
+      <div class="field"><label for="first-server">先發球</label>
+        <select id="first-server"><option value="0">A</option><option value="1">B</option></select></div>
+      <div class="field"><label for="no-ad">Deuce 決勝分（No-Ad）</label><input type="checkbox" id="no-ad"></div>
+    </div>
+  </section>
+
+  <!-- Saved sessions. -->
+  <section class="tab" id="tab-history" hidden>
+    <div id="history-list"></div>
+    <div class="card" id="history-detail" hidden></div>
+    <div class="row">
+      <button id="history-export">匯出全部 (JSON)</button>
+      <button id="history-clear">清除紀錄</button>
+    </div>
+  </section>
+
+  <!-- Settings. -->
+  <section class="tab" id="tab-settings" hidden>
+    <div class="card">
+      <div class="field"><label for="set-hand">持拍手<small>自動判斷通常沒問題；判反了就選你的持拍手</small></label>
+        <select id="set-hand"><option value="auto">自動判斷</option><option value="right">右手</option><option value="left">左手</option></select></div>
+      <div class="field"><label for="set-model">姿勢模型<small>「快速」較省電、較流暢；「標準」較準</small></label>
+        <select id="set-model"><option value="full">標準</option><option value="lite">快速</option></select></div>
+      <div class="field"><label for="set-view">視角校正<small>從側面或高處拍時，把骨架轉成正面/背面來判斷</small></label>
+        <select id="set-view"><option value="auto">自動</option><option value="on">一律校正</option><option value="off">關閉</option></select></div>
+    </div>
+    <div class="card">
+      <h2>語音播報</h2>
+      <div class="field"><label for="set-voice">每一拍唸出結果</label><input type="checkbox" id="set-voice" checked></div>
+      <div class="field"><label for="set-say-speed">包含估計球速</label><input type="checkbox" id="set-say-speed" checked></div>
+      <div class="field"><label for="set-say-score">包含分數</label><input type="checkbox" id="set-say-score" checked></div>
+    </div>
+    <div class="card">
+      <h2>估計球速</h2>
+      <p class="tip">
+        沒有追蹤球的時候，球速是由手腕揮動的速度推算的粗略值（可能差 25% 以上）。
+        如果你有某一球的實際球速（測速槍、球場測速），可以用它校正之後的估計。
+      </p>
+      <div class="field"><label for="set-speed-scale">校正倍率<small>1 = 不校正</small></label>
+        <input type="number" id="set-speed-scale" min="0.3" max="3" step="0.01" value="1"></div>
+      <div class="field"><label for="known-speed">最近一拍的實際球速 (km/h)</label>
+        <input type="number" id="known-speed" min="10" max="260" step="1" placeholder="例如 120"></div>
+      <div class="row"><button id="apply-known">用最近一拍校正</button><span class="tip" id="known-result"></span></div>
+    </div>
+    <p class="tip" id="app-version"></p>
+  </section>
+</main>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" data-tab="live" aria-selected="true"><span class="icon">🎾</span>即時</button>
+  <button role="tab" data-tab="video"><span class="icon">🎬</span>影片</button>
+  <button role="tab" data-tab="score"><span class="icon">🔢</span>計分</button>
+  <button role="tab" data-tab="history"><span class="icon">🗂️</span>紀錄</button>
+  <button role="tab" data-tab="settings"><span class="icon">⚙️</span>設定</button>
+</nav>
+
+<pre id="test-report" hidden></pre>
+<script type="module" src="app.js"></script>
+</body>
+</html>

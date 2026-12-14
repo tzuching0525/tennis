@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>parity</title>
+</head>
+<body>
+<!-- Runs the JavaScript ports on data analysed by Python and reports the
+     differences. Used by tests/test_phone.py: ?fixtures=<url of the JSON>. -->
+<pre id="report">running</pre>
+<script type="module">
+import { JOINT_NAMES, DEFAULT_CONFIG, analyze, resample } from '../core/analysis.js';
+import { cropAround, searchTiles } from '../core/pose-engine.js';
+import { Match } from '../core/scoring.js';
+
+const TOL = 1e-6;
+const FEATURES = ['peak_speed', 'path_length', 'contact_height_max', 'path_angle_deg', 'y_end',
+  'x_start', 'x_contact', 'x_end', 'start_frame', 'end_frame'];
+
+function close(a, b) {
+  if (a == null || b == null) return (a == null || Number.isNaN(a)) && (b == null || Number.isNaN(b));
+  return Math.abs(a - b) <= TOL * Math.max(1, Math.abs(a), Math.abs(b));
+}
+
+const arr = (values) => Float64Array.from(values, (v) => (v === null ? NaN : v));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function toSequence(c) {
+  const joints = {};
+  let world = null;
+  for (const name of JOINT_NAMES) {
+    joints[name] = { x: arr(c.joints[name].x), y: arr(c.joints[name].y) };
+    if (c.world) {
+      world ||= {};
+      world[name] = { x: arr(c.world[name].x), y: arr(c.world[name].y), z: arr(c.world[name].z) };
+    }
+  }
+  return { fps: c.fps, width: c.width, height: c.height, n: c.n, joints, world };
+}
+
+// The same poses as camera frames at exact times, then put back on the grid.
+function viaResample(seq) {
+  const frames = [];
+  for (let i = 0; i < seq.n; i++) {
+    const pts = new Float32Array(2 * JOINT_NAMES.length);
+    const world = seq.world ? new Float32Array(3 * JOINT_NAMES.length) : null;
+    let any = false;
+    JOINT_NAMES.forEach((name, k) => {
+      pts[2 * k] = seq.joints[name].x[i];
+      pts[2 * k + 1] = seq.joints[name].y[i];
+      any ||= Number.isFinite(pts[2 * k]);
+      if (world) ['x', 'y', 'z'].forEach((a, c) => { world[3 * k + c] = seq.world[name][a][i]; });
+    });
+    frames.push({ t: i / seq.fps, pts: any ? pts : null, world });
+  }
+  // Float32 storage, as the app keeps it: only labels and contact frames are compared.
+  return resample(frames, seq.fps, seq.width, seq.height, 0, (seq.n - 1) / seq.fps, 0);
+}
+
+function compare(c, result) {
+  const problems = [];
+  const exp = c.expected;
+  if (result.orientation.racket_arm !== exp.orientation.racket_arm
+      || result.orientation.forehand_sign !== exp.orientation.forehand_sign) {
+    problems.push(`orientation ${JSON.stringify(result.orientation)} != ${JSON.stringify(exp.orientation)}`);
+  }
+  const view = result.view;
+  if (!view !== !exp.view
+      || (exp.view && (!close(view.yaw_deg, exp.view.yaw_deg) || !close(view.elev_deg, exp.view.elev_deg)))) {
+    problems.push(`view ${JSON.stringify(view)} != ${JSON.stringify(exp.view)}`);
+  }
+  if (result.view_corrected !== exp.view_corrected) problems.push(`view_corrected ${result.view_corrected}`);
+  if (result.shots.length !== exp.shots.length) {
+    problems.push(`${result.shots.length} shots != ${exp.shots.length}: `
+      + `${result.shots.map((s) => s.contact_frame)} vs ${exp.shots.map((s) => s.contact_frame)}`);
+    return problems;
+  }
+  result.shots.forEach((s, i) => {
+    const e = exp.shots[i];
+    for (const k of ['contact_frame', 'stroke', 'side', 'spin']) {
+      if (s[k] !== e[k]) problems.push(`shot ${i} ${k}: ${s[k]} != ${e[k]}`);
+    }
+    for (const k of ['confidence', 'swing_speed_ms', 'ball_speed_kmh']) {
+      if (!close(s[k], e[k])) problems.push(`shot ${i} ${k} ${s[k]} != ${e[k]}`);
+    }
+    const score = s.rating ? s.rating.score : null;
+    if (!close(score, e.score)) problems.push(`shot ${i} score ${score} != ${e.score}`);
+    for (const k of FEATURES) {
+      if (!close(s.features[k], e.features[k])) problems.push(`shot ${i} ${k}: ${s.features[k]} != ${e.features[k]}`);
+    }
+  });
+  return problems;
+}
+
+function checkCrops(crops) {
+  const failures = [];
+  crops.forEach((c, i) => {
+    const got = cropAround(Float64Array.from(c.points), c.width, c.height);
+    const gotMoved = cropAround(Float64Array.from(c.moved), c.width, c.height, c.current);
+    if (!same(got, c.crop)) failures.push({ i, crop: got, want: c.crop });
+    if (!same(gotMoved, c.crop_moved)) failures.push({ i, moved: gotMoved, want: c.crop_moved });
+    if (!same(searchTiles(c.width, c.height), c.tiles)) failures.push({ i, tiles: true });
+  });
+  return failures;
+}
+
+function checkScoring(matches) {
+  const failures = [];
+  matches.forEach((m, i) => {
+    const match = new Match(m.format, m.first, ['甲', '乙']);
+    for (const [k, step] of m.steps.entries()) {
+      if (step.undo) match.undo();
+      else match.pointWonBy(step.point);
+      if (match.scoreText() !== step.text) {
+        failures.push({ match: i, step: k, got: match.scoreText(), want: step.text });
+        break;
+      }
+      // A saved match must come back the same.
+      if (k % 37 === 0) {
+        const again = Match.fromJSON(JSON.parse(JSON.stringify(match.toJSON())));
+        if (again.scoreText() !== step.text) failures.push({ match: i, step: k, restored: again.scoreText() });
+      }
+    }
+  });
+  return failures;
+}
+
+async function main() {
+  const url = new URLSearchParams(location.search).get('fixtures');
+  const data = await (await fetch(url)).json();
+  const cases = Array.isArray(data) ? data : data.cases;
+  const report = { cases: cases.length, failures: [], resampleFailures: [] };
+  for (const c of cases) {
+    const cfg = { ...DEFAULT_CONFIG, ...c.config };
+    const seq = toSequence(c);
+    const problems = compare(c, analyze(seq, cfg));
+    if (problems.length) report.failures.push({ name: c.name, problems: problems.slice(0, 6) });
+    // Via the camera-frame path the labels and contact frames must still agree.
+    const again = analyze(viaResample(seq), cfg);
+    const want = c.expected.shots.map((s) => `${s.contact_frame}:${s.stroke}|${s.side || ''}|${s.spin || ''}`);
+    const got = again.shots.map((s) => `${s.contact_frame}:${s.key}`);
+    if (!same(got, want)) report.resampleFailures.push({ name: c.name, got, want });
+  }
+  if (!Array.isArray(data)) {
+    report.crops = data.crops.length;
+    report.cropFailures = checkCrops(data.crops).slice(0, 10);
+    report.scoring = data.scoring.length;
+    report.scoringFailures = checkScoring(data.scoring).slice(0, 10);
+  }
+  document.getElementById('report').textContent = JSON.stringify(report);
+  document.title = 'done';
+}
+main().catch((e) => {
+  document.getElementById('report').textContent = JSON.stringify({ error: String(e && e.stack || e) });
+  document.title = 'done';
+});
+</script>
+</body>
+</html>

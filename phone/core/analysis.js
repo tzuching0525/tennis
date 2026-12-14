@@ -1,0 +1,839 @@
+// Stroke analysis from a pose sequence: a port of the Python package
+// (src/tennis_ai: pose.clean_pose, swing.*, classify.*, pipeline.analyze).
+// Keep the two in step: tests/test_phone.py runs both on the same poses and
+// compares the shots.
+//
+// A sequence here is { fps, width, height, n, joints, world } where joints
+// maps a landmark name to { x: Float64Array(n), y: Float64Array(n) } in image
+// pixels (y down), NaN where the player was not found. world is null or maps
+// the same names to { x, y, z }: MediaPipe's 3D estimate in metres, hips at
+// the origin, axes as the camera's (x right, y down, z away from the camera).
+
+export const LANDMARKS = {
+  nose: 0,
+  left_shoulder: 11,
+  right_shoulder: 12,
+  left_elbow: 13,
+  right_elbow: 14,
+  left_wrist: 15,
+  right_wrist: 16,
+  left_hip: 23,
+  right_hip: 24,
+  left_knee: 25,
+  right_knee: 26,
+  left_ankle: 27,
+  right_ankle: 28,
+};
+export const JOINT_NAMES = Object.keys(LANDMARKS); // in landmark order
+export const SKELETON_EDGES = [
+  ['left_shoulder', 'right_shoulder'], ['left_shoulder', 'left_elbow'], ['left_elbow', 'left_wrist'],
+  ['right_shoulder', 'right_elbow'], ['right_elbow', 'right_wrist'], ['left_shoulder', 'left_hip'],
+  ['right_shoulder', 'right_hip'], ['left_hip', 'right_hip'], ['left_hip', 'left_knee'],
+  ['left_knee', 'left_ankle'], ['right_hip', 'right_knee'], ['right_knee', 'right_ankle'],
+];
+
+// Same values as AnalysisConfig in src/tennis_ai/config.py.
+export const DEFAULT_CONFIG = Object.freeze({
+  handedness: 'auto', // 'auto' | 'right' | 'left' (as the pose model labels the arms)
+  camera_view: 'auto', // 'auto' | 'behind' | 'front'
+  view_correction: 'auto', // 'auto' | 'on' | 'off' (view.py)
+  view_min_side_on_deg: 20.0,
+  view_min_elev_deg: 15.0,
+  max_gap_s: 0.25,
+  smoothing_window_s: 0.15,
+  min_peak_speed: 3.0,
+  min_swing_interval_s: 0.8,
+  dominance_window_s: 1.3,
+  dominance_ratio: 0.6,
+  preparation_window_s: 1.2,
+  recovery_window_s: 1.0,
+  preparation_speed_ratio: 1.25,
+  min_swing_path: 0.35,
+  reversal_speed_ratio: 0.2,
+  max_backswing_s: 0.8,
+  max_followthrough_s: 0.8,
+  contact_window_s: 0.1,
+  overhead_lookback_s: 0.25,
+  overhead_min_height: 0.95,
+  side_threshold: -0.3,
+  volley_max_path: 1.5,
+  slice_finish_weight: 60.0,
+  slice_max_lift: 29.0,
+  topspin_min_angle: 45.0,
+  lob_min_angle: 65.0,
+  lob_min_finish_height: 1.2,
+  serve_min_gap_s: 4.0,
+});
+export const ARM_TRAVEL_WINDOW_S = 0.1; // swing.ARM_TRAVEL_WINDOW_S
+
+// ------------------------------------------------------------------ numerics
+// Python's round(): halves go to the even neighbour (round(4.5) == 4).
+export function pyRound(x) {
+  if (Math.abs(x % 1) === 0.5) return 2 * Math.round(x / 2);
+  return Math.round(x);
+}
+
+// min()/max() with Python's NaN behaviour: the first argument wins unless the
+// second compares strictly smaller/larger.
+const pyMin = (a, b) => (b < a ? b : a);
+
+const finite = (v) => Number.isFinite(v);
+
+// numpy.nanpercentile with linear interpolation.
+export function nanPercentile(values, q) {
+  const v = [];
+  for (const x of values) if (finite(x)) v.push(x);
+  if (!v.length) return NaN;
+  v.sort((a, b) => a - b);
+  const rank = (q / 100) * (v.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  return v[lo] + (v[hi] - v[lo]) * (rank - lo);
+}
+export const nanMedian = (values) => nanPercentile(values, 50);
+
+function nanMax(values) {
+  let m = NaN;
+  for (const x of values) if (finite(x) && !(m >= x)) m = x;
+  return m;
+}
+
+// Least-squares fit of a polynomial in t, evaluated at the given points.
+function polyFitEval(ts, ys, order, at) {
+  const k = order + 1;
+  const ata = Array.from({ length: k }, () => new Float64Array(k));
+  const aty = new Float64Array(k);
+  ts.forEach((t, i) => {
+    const pw = [1];
+    for (let p = 1; p < k; p++) pw.push(pw[p - 1] * t);
+    for (let r = 0; r < k; r++) {
+      aty[r] += pw[r] * ys[i];
+      for (let c = 0; c < k; c++) ata[r][c] += pw[r] * pw[c];
+    }
+  });
+  const coef = solve(ata, aty);
+  return at.map((t) => coef.reduce((sum, c, p) => sum + c * t ** p, 0));
+}
+
+function solve(a, b) {
+  // Gaussian elimination with partial pivoting (tiny systems only).
+  const n = b.length;
+  const m = a.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(m[r][col]) > Math.abs(m[piv][col])) piv = r;
+    [m[col], m[piv]] = [m[piv], m[col]];
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = m[r][col] / m[col][col];
+      for (let c = col; c <= n; c++) m[r][c] -= f * m[col][c];
+    }
+  }
+  return m.map((row, i) => row[n] / row[i]);
+}
+
+const savgolCache = new Map();
+function savgolCoeffs(window, order) {
+  const key = `${window}:${order}`;
+  if (!savgolCache.has(key)) {
+    const half = (window - 1) / 2;
+    const ts = Array.from({ length: window }, (_, i) => i - half);
+    // Weight of each sample in the fitted value at the centre.
+    const coeffs = ts.map((_, j) => {
+      const unit = ts.map((__, i) => (i === j ? 1 : 0));
+      return polyFitEval(ts, unit, order, [0])[0];
+    });
+    savgolCache.set(key, coeffs);
+  }
+  return savgolCache.get(key);
+}
+
+// scipy.signal.savgol_filter(x, window, order) with its default mode="interp".
+export function savgol(x, window, order) {
+  const n = x.length;
+  const half = (window - 1) / 2;
+  const c = savgolCoeffs(window, order);
+  const out = new Float64Array(n);
+  for (let i = half; i < n - half; i++) {
+    let s = 0;
+    for (let j = 0; j < window; j++) s += c[j] * x[i - half + j];
+    out[i] = s;
+  }
+  const local = Array.from({ length: window }, (_, i) => i);
+  const head = polyFitEval(local, Array.from(x.slice(0, window)), order, local.slice(0, half));
+  const tail = polyFitEval(local, Array.from(x.slice(n - window)), order, local.slice(window - half));
+  head.forEach((v, i) => { out[i] = v; });
+  tail.forEach((v, i) => { out[n - half + i] = v; });
+  return out;
+}
+
+// [start, stop) runs of consecutive true values.
+function trueRuns(mask) {
+  const runs = [];
+  let start = -1;
+  for (let i = 0; i <= mask.length; i++) {
+    const on = i < mask.length && mask[i];
+    if (on && start < 0) start = i;
+    if (!on && start >= 0) { runs.push([start, i]); start = -1; }
+  }
+  return runs;
+}
+
+// pose.fill_gaps: interpolate interior NaN runs of at most maxGap samples.
+export function fillGaps(x, maxGap) {
+  const out = Float64Array.from(x);
+  const n = out.length;
+  for (const [start, stop] of trueRuns(Array.from(out, Number.isNaN))) {
+    if (start === 0 || stop === n || stop - start > maxGap) continue;
+    const a = out[start - 1];
+    const b = out[stop];
+    for (let i = start; i < stop; i++) out[i] = a + ((b - a) * (i - start + 1)) / (stop - start + 1);
+  }
+  return out;
+}
+
+// pose.smooth_valid_runs: Savitzky-Golay over each run without NaNs.
+export function smoothValidRuns(x, window, order = 2) {
+  const out = Float64Array.from(x);
+  for (const [start, stop] of trueRuns(Array.from(x, (v) => !Number.isNaN(v)))) {
+    const length = stop - start;
+    const w = Math.min(window, length % 2 === 1 ? length : length - 1);
+    if (w > order + 1) out.set(savgol(x.subarray(start, stop), w, order), start);
+  }
+  return out;
+}
+
+// numpy.gradient along time, then the norm, times fps.
+function speedOf(p, fps) {
+  const n = p.x.length;
+  const out = new Float64Array(n);
+  if (n < 2) return out;
+  for (let i = 0; i < n; i++) {
+    const lo = i === 0 ? 0 : i - 1;
+    const hi = i === n - 1 ? n - 1 : i + 1;
+    const div = hi - lo;
+    const dx = (p.x[hi] - p.x[lo]) / div;
+    const dy = (p.y[hi] - p.y[lo]) / div;
+    out[i] = Math.hypot(dx, dy) * fps;
+  }
+  return out;
+}
+
+function rollingNanMedian(x, window) {
+  let w = Math.max(1, Math.min(window, x.length));
+  if (w % 2 === 0) w -= 1;
+  if (w <= 1) return Float64Array.from(x);
+  const half = (w - 1) / 2;
+  const n = x.length;
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const win = [];
+    for (let j = i - half; j <= i + half; j++) win.push(x[Math.min(n - 1, Math.max(0, j))]);
+    out[i] = nanMedian(win);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------- sequences
+export function emptySequence(n, fps, width, height, withWorld = false) {
+  const joints = {};
+  const world = withWorld ? {} : null;
+  for (const name of JOINT_NAMES) {
+    joints[name] = { x: new Float64Array(n).fill(NaN), y: new Float64Array(n).fill(NaN) };
+    if (world) {
+      world[name] = {
+        x: new Float64Array(n).fill(NaN), y: new Float64Array(n).fill(NaN), z: new Float64Array(n).fill(NaN),
+      };
+    }
+  }
+  return { fps, width, height, n, joints, world };
+}
+
+// pose.clean_pose
+export function cleanPose(seq, cfg = DEFAULT_CONFIG) {
+  const maxGap = Math.max(1, pyRound(cfg.max_gap_s * seq.fps));
+  let window = Math.max(3, pyRound(cfg.smoothing_window_s * seq.fps));
+  if (window % 2 === 0) window += 1;
+  const clean = (v) => smoothValidRuns(fillGaps(v, maxGap), window);
+  const joints = {};
+  for (const [name, p] of Object.entries(seq.joints)) joints[name] = { x: clean(p.x), y: clean(p.y) };
+  let world = null;
+  if (seq.world) {
+    world = {};
+    for (const [name, p] of Object.entries(seq.world)) world[name] = { x: clean(p.x), y: clean(p.y), z: clean(p.z) };
+  }
+  return { ...seq, joints, world };
+}
+
+// ------------------------------------------------------------------- view.py
+const DEG = 180 / Math.PI;
+
+function trunkOf(j, i) {
+  const { left_shoulder: ls, right_shoulder: rs, left_hip: lh, right_hip: rh } = j;
+  const t = [(ls.x[i] + rs.x[i]) / 2 - (lh.x[i] + rh.x[i]) / 2, (ls.y[i] + rs.y[i]) / 2 - (lh.y[i] + rh.y[i]) / 2];
+  if (ls.z) t.push((ls.z[i] + rs.z[i]) / 2 - (lh.z[i] + rh.z[i]) / 2);
+  return t;
+}
+
+// view.level then view.turn of one point.
+function levelTurn(x, y, z, view) {
+  const e = view.elev_deg / DEG;
+  const a = view.yaw_deg / DEG;
+  const y1 = y * Math.cos(e) + z * Math.sin(e);
+  const z1 = -y * Math.sin(e) + z * Math.cos(e);
+  return [x * Math.cos(a) + z1 * Math.sin(a), y1, -x * Math.sin(a) + z1 * Math.cos(a)];
+}
+
+// view.estimate_view: { yaw_deg, elev_deg, side_on_deg } or null.
+export function estimateView(seq) {
+  const w = seq.world;
+  if (!w) return null;
+  const ux = []; const uy = []; const uz = [];
+  for (let i = 0; i < seq.n; i++) {
+    const [x, y, z] = trunkOf(w, i);
+    if (!finite(x) || !finite(y) || !finite(z)) continue;
+    const norm = Math.hypot(x, y, z);
+    ux.push(x / norm); uy.push(y / norm); uz.push(z / norm);
+  }
+  if (ux.length < 3) return null;
+  const elev = -Math.atan2(nanMedian(uz), -nanMedian(uy)) * DEG;
+  const level = { yaw_deg: 0, elev_deg: elev };
+  let sin = 0; let cos = 0; let count = 0;
+  for (const [l, r] of [['left_hip', 'right_hip'], ['left_shoulder', 'right_shoulder']]) {
+    for (let i = 0; i < seq.n; i++) {
+      const pl = levelTurn(w[l].x[i], w[l].y[i], w[l].z[i], level);
+      const pr = levelTurn(w[r].x[i], w[r].y[i], w[r].z[i], level);
+      const a = Math.atan2(pr[2] - pl[2], pr[0] - pl[0]);
+      if (!finite(a)) continue;
+      sin += Math.sin(2 * a); cos += Math.cos(2 * a); count++;
+    }
+  }
+  const yaw = count ? (Math.atan2(sin / count, cos / count) / 2) * DEG : NaN;
+  return { yaw_deg: yaw, elev_deg: elev, side_on_deg: Math.abs(yaw) };
+}
+
+export const needsCorrection = (view, cfg) => view.side_on_deg >= cfg.view_min_side_on_deg
+  || Math.abs(view.elev_deg) >= cfg.view_min_elev_deg;
+
+// view.standard_view: as a level camera square to the player's stance would see it.
+export function standardView(seq, view) {
+  if (!seq.world) return seq;
+  const px = []; const m = [];
+  for (let i = 0; i < seq.n; i++) {
+    px.push(Math.hypot(...trunkOf(seq.joints, i)));
+    m.push(Math.hypot(...trunkOf(seq.world, i)));
+  }
+  const torsoPx = nanMedian(px); const torsoM = nanMedian(m);
+  if (!finite(torsoPx) || !finite(torsoM) || torsoM <= 0) return seq;
+  const s = torsoPx / torsoM;
+  const { left_hip: lh, right_hip: rh } = seq.joints;
+  const out = emptySequence(seq.n, seq.fps, seq.width, seq.height);
+  out.world = seq.world;
+  for (const name of JOINT_NAMES) {
+    const w = seq.world[name];
+    for (let i = 0; i < seq.n; i++) {
+      const [x, y] = levelTurn(w.x[i], w.y[i], w.z[i], view);
+      out.joints[name].x[i] = s * x + (lh.x[i] + rh.x[i]) / 2;
+      out.joints[name].y[i] = s * y + (lh.y[i] + rh.y[i]) / 2;
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ swing_speed.py
+export const BALL_PER_WRIST = Object.freeze({ groundstroke: 3.3, serve: 4.9, overhead: 4.5, volley: 2.5 });
+export const TORSO_M = 0.49;
+export const MAX_WRIST_MS = 14.0;
+
+export function wristSpeedMs(pose, orientation, features, cfg = DEFAULT_CONFIG) {
+  let arm = orientation.racket_arm;
+  if (features.hitting_wrist === 'other') arm = arm === 'right' ? 'left' : 'right';
+  if (pose.world && pose.n > 1) {
+    const p = pose.world[`${arm}_wrist`];
+    const k = Math.max(1, pyRound(cfg.contact_window_s * pose.fps));
+    const c = features.contact_frame;
+    const near = [];
+    for (let i = Math.max(0, c - k); i <= Math.min(pose.n - 1, c + k); i++) {
+      const lo = i === 0 ? 0 : i - 1;
+      const hi = i === pose.n - 1 ? pose.n - 1 : i + 1;
+      const d = hi - lo;
+      near.push(Math.hypot((p.x[hi] - p.x[lo]) / d, (p.y[hi] - p.y[lo]) / d, (p.z[hi] - p.z[lo]) / d) * pose.fps);
+    }
+    const peak = nanMax(near);
+    if (finite(peak)) return peak;
+  }
+  return features.peak_speed * TORSO_M;
+}
+
+export function ballSpeedKmh(stroke, wristMs, scale = 1) {
+  const factor = BALL_PER_WRIST[stroke];
+  if (factor === undefined || !finite(wristMs) || wristMs > MAX_WRIST_MS) return null;
+  return wristMs * factor * 3.6 * scale;
+}
+
+function torsoFrame(seq) {
+  const { left_shoulder: ls, right_shoulder: rs, left_hip: lh, right_hip: rh } = seq.joints;
+  const n = seq.n;
+  const cx = new Float64Array(n);
+  const cy = new Float64Array(n);
+  const torso = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    cx[i] = (ls.x[i] + rs.x[i] + lh.x[i] + rh.x[i]) / 4;
+    cy[i] = (ls.y[i] + rs.y[i] + lh.y[i] + rh.y[i]) / 4;
+    torso[i] = Math.hypot((ls.x[i] + rs.x[i]) / 2 - (lh.x[i] + rh.x[i]) / 2,
+      (ls.y[i] + rs.y[i]) / 2 - (lh.y[i] + rh.y[i]) / 2);
+  }
+  return { cx, cy, scale: rollingNanMedian(torso, pyRound(seq.fps)) };
+}
+
+function relative(seq, name, frame, flipX = 1, flipY = 1) {
+  const p = seq.joints[name];
+  const n = seq.n;
+  const x = new Float64Array(n);
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    x[i] = ((p.x[i] - frame.cx[i]) / frame.scale[i]) * flipX;
+    y[i] = ((p.y[i] - frame.cy[i]) / frame.scale[i]) * flipY;
+  }
+  return { x, y };
+}
+
+// swing.detect_orientation
+export function detectOrientation(seq, cfg = DEFAULT_CONFIG) {
+  const frame = torsoFrame(seq);
+  let arm = cfg.handedness;
+  if (arm === 'auto') {
+    const w = Math.max(1, pyRound(ARM_TRAVEL_WINDOW_S * seq.fps));
+    const effort = {};
+    for (const side of ['right', 'left']) {
+      const rel = relative(seq, `${side}_wrist`, frame);
+      let travel;
+      if (seq.n > 2 * w) {
+        travel = new Float64Array(seq.n - 2 * w);
+        for (let i = 0; i < travel.length; i++) {
+          travel[i] = Math.hypot(rel.x[i + 2 * w] - rel.x[i], rel.y[i + 2 * w] - rel.y[i]);
+        }
+      } else {
+        travel = speedOf(rel, seq.fps);
+      }
+      const e = nanPercentile(travel, 95);
+      effort[side] = finite(e) ? e : 0;
+    }
+    arm = effort.left > effort.right ? 'left' : 'right';
+  }
+  const other = arm === 'right' ? 'left' : 'right';
+  let sign;
+  if (cfg.camera_view === 'auto') {
+    const a = seq.joints[`${arm}_shoulder`].x;
+    const b = seq.joints[`${other}_shoulder`].x;
+    const median = nanMedian(Array.from(a, (v, i) => v - b[i]));
+    sign = finite(median) && median < 0 ? -1 : 1;
+  } else {
+    sign = (arm === 'right' ? 1 : -1) * (cfg.camera_view === 'behind' ? 1 : -1);
+  }
+  return { racket_arm: arm, forehand_sign: sign };
+}
+
+// swing.compute_body_motion (orientation can be given, e.g. from a longer history)
+export function computeBodyMotion(seq, cfg = DEFAULT_CONFIG, orientation = null) {
+  const frame = torsoFrame(seq);
+  const orient = orientation || detectOrientation(seq, cfg);
+  const other = orient.racket_arm === 'right' ? 'left' : 'right';
+  const dominant = relative(seq, `${orient.racket_arm}_wrist`, frame, orient.forehand_sign, -1);
+  const otherWrist = relative(seq, `${other}_wrist`, frame, orient.forehand_sign, -1);
+  return {
+    fps: seq.fps,
+    n: seq.n,
+    orientation: orient,
+    dominant,
+    other: otherWrist,
+    dominantSpeed: speedOf(dominant, seq.fps),
+    otherSpeed: speedOf(otherWrist, seq.fps),
+  };
+}
+
+const nanToNum = (v) => (Number.isNaN(v) ? 0 : v);
+
+function directionAt(motion, p) {
+  const useOther = nanToNum(motion.otherSpeed[p]) > nanToNum(motion.dominantSpeed[p]);
+  const w = useOther ? motion.other : motion.dominant;
+  const lo = Math.max(0, p - 1);
+  const hi = Math.min(motion.n - 1, p + 1);
+  const vx = w.x[hi] - w.x[lo];
+  const vy = w.y[hi] - w.y[lo];
+  const norm = Math.hypot(vx, vy);
+  if (!finite(norm) || norm === 0) return [NaN, NaN];
+  return [vx / norm, vy / norm];
+}
+
+// scipy.signal.find_peaks(x, height=height, distance=distance)
+export function findPeaks(x, height, distance) {
+  const n = x.length;
+  let peaks = [];
+  let i = 1;
+  while (i < n - 1) {
+    if (x[i - 1] < x[i]) {
+      let ahead = i + 1;
+      while (ahead < n - 1 && x[ahead] === x[i]) ahead++;
+      if (x[ahead] < x[i]) {
+        peaks.push(Math.floor((i + ahead - 1) / 2));
+        i = ahead;
+      }
+    }
+    i++;
+  }
+  peaks = peaks.filter((p) => x[p] >= height);
+  if (distance > 1 && peaks.length > 1) {
+    const keep = peaks.map(() => true);
+    const order = peaks.map((_, j) => j).sort((a, b) => x[peaks[a]] - x[peaks[b]] || a - b);
+    for (let r = order.length - 1; r >= 0; r--) {
+      const j = order[r];
+      if (!keep[j]) continue;
+      for (let k = j - 1; k >= 0 && peaks[j] - peaks[k] < distance; k--) keep[k] = false;
+      for (let k = j + 1; k < peaks.length && peaks[k] - peaks[j] < distance; k++) keep[k] = false;
+    }
+    peaks = peaks.filter((_, j) => keep[j]);
+  }
+  return peaks;
+}
+
+// swing.detect_swings
+export function detectSwings(motion, cfg = DEFAULT_CONFIG) {
+  const fps = motion.fps;
+  const combined = new Float64Array(motion.n);
+  for (let i = 0; i < motion.n; i++) {
+    const a = motion.dominantSpeed[i];
+    const b = motion.otherSpeed[i];
+    // numpy.fmax ignores a NaN when the other value is a number.
+    combined[i] = nanToNum(Number.isNaN(a) ? b : Number.isNaN(b) ? a : Math.max(a, b));
+  }
+  const distance = Math.max(1, pyRound(cfg.min_swing_interval_s * fps));
+  const peaks = findPeaks(combined, cfg.min_peak_speed, distance);
+  if (!peaks.length) return [];
+  const heights = peaks.map((p) => combined[p]);
+  const directions = peaks.map((p) => directionAt(motion, p));
+  const prepWindow = pyRound(cfg.preparation_window_s * fps);
+  const recoveryWindow = pyRound(cfg.recovery_window_s * fps);
+  const fasterReverse = (i, j) =>
+    directions[i][0] * directions[j][0] < 0 && heights[j] >= cfg.preparation_speed_ratio * heights[i];
+  const preparation = (i) => {
+    for (let j = i + 1; j < peaks.length; j++) {
+      if (peaks[j] - peaks[i] <= prepWindow && fasterReverse(i, j)) return true;
+    }
+    return false;
+  };
+  const recovery = (i) => {
+    for (let j = 0; j < i; j++) {
+      if (peaks[i] - peaks[j] <= recoveryWindow && fasterReverse(i, j)) return true;
+    }
+    return false;
+  };
+  const candidates = peaks.map((_, i) => i).filter((i) => !(preparation(i) || recovery(i)));
+  const keptPeaks = candidates.map((i) => peaks[i]);
+  const keptHeights = candidates.map((i) => heights[i]);
+  const window = pyRound(cfg.dominance_window_s * fps);
+  return keptPeaks.filter((p, i) => {
+    let near = -Infinity;
+    keptPeaks.forEach((q, j) => { if (Math.abs(q - p) <= window) near = Math.max(near, keptHeights[j]); });
+    return keptHeights[i] >= cfg.dominance_ratio * near;
+  });
+}
+
+const angle = (dy, dx) => (Math.atan2(dy, Math.abs(dx)) * 180) / Math.PI;
+
+// swing.extract_features
+export function extractFeatures(motion, contact, cfg = DEFAULT_CONFIG) {
+  const fps = motion.fps;
+  const n = motion.n;
+  const domPeak = nanToNum(motion.dominantSpeed[contact]);
+  const othPeak = nanToNum(motion.otherSpeed[contact]);
+  const useOther = othPeak > 1.3 * domPeak;
+  const wrist = useOther ? motion.other : motion.dominant;
+  const speed = Array.from(useOther ? motion.otherSpeed : motion.dominantSpeed, nanToNum);
+  const peak = speed[contact];
+
+  const threshold = cfg.reversal_speed_ratio * peak;
+  const lo = Math.max(0, contact - pyRound(cfg.max_backswing_s * fps));
+  const hi = Math.min(n - 1, contact + pyRound(cfg.max_followthrough_s * fps));
+  let start = lo;
+  for (let i = contact - 1; i >= lo; i--) if (speed[i] < threshold) { start = i; break; }
+  let end = hi;
+  for (let i = contact + 1; i <= hi; i++) if (speed[i] < threshold) { end = i; break; }
+
+  const xs = wrist.x;
+  const ys = wrist.y;
+  let pathLength = 0;
+  for (let i = start; i < end; i++) {
+    const step = Math.hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]);
+    if (finite(step)) pathLength += step;
+  }
+
+  const k = Math.max(1, pyRound(cfg.contact_window_s * fps));
+  const a = Math.max(start, contact - k);
+  const b = Math.min(end, contact + k);
+  const lookback = Math.max(k, pyRound(cfg.overhead_lookback_s * fps));
+  const windowYs = ys.slice(Math.max(0, contact - lookback), Math.min(n, contact + k + 1));
+
+  let lowIdx = contact;
+  let lowest = Infinity;
+  for (let i = start; i <= contact; i++) {
+    if (finite(ys[i]) && ys[i] < lowest) { lowest = ys[i]; lowIdx = i; }
+  }
+  const contactAngle = angle(ys[b] - ys[a], xs[b] - xs[a]);
+  const followAngle = angle(ys[end] - ys[lowIdx], xs[end] - xs[lowIdx]);
+  return {
+    contact_frame: contact,
+    start_frame: start,
+    end_frame: end,
+    contact_time_s: contact / fps,
+    hitting_wrist: useOther ? 'other' : 'dominant',
+    peak_speed: peak,
+    duration_s: (end - start) / fps,
+    path_length: pathLength,
+    x_start: xs[start],
+    x_contact: xs[contact],
+    x_end: xs[end],
+    y_start: ys[start],
+    y_contact: ys[contact],
+    y_end: ys[end],
+    y_low_before: ys[lowIdx],
+    contact_height_max: nanMax(windowYs),
+    path_angle_deg: (contactAngle + followAngle) / 2,
+    contact_angle_deg: contactAngle,
+    follow_angle_deg: followAngle,
+  };
+}
+
+// ------------------------------------------------------------ classification
+const ZH = {
+  serve: '發球', overhead: '高壓', volley: '截擊', forehand: '正拍', backhand: '反拍',
+  topspin: '上旋', flat: '平擊', slice: '切削', lob: '高吊球',
+};
+
+export function shotLabel(stroke, side, spin, lang = 'zh') {
+  if (lang === 'zh') {
+    if (stroke === 'serve' || stroke === 'overhead') return ZH[stroke];
+    const sideTxt = ZH[side] || '';
+    if (stroke === 'volley') return `${sideTxt}截擊`;
+    return `${sideTxt}${ZH[spin] || ''}`;
+  }
+  if (stroke === 'serve' || stroke === 'overhead') return stroke[0].toUpperCase() + stroke.slice(1);
+  const sideTxt = side ? side[0].toUpperCase() + side.slice(1) : '';
+  if (stroke === 'volley') return `${sideTxt} volley`;
+  return `${sideTxt} ${spin || ''}`.trim();
+}
+
+export const labelKey = (stroke, side, spin) => [stroke, side || '', spin || ''].join('|');
+
+export function labelOptions() {
+  const combos = [];
+  for (const side of ['forehand', 'backhand']) {
+    for (const spin of ['topspin', 'flat', 'slice', 'lob']) combos.push(['groundstroke', side, spin]);
+    combos.push(['volley', side, null]);
+  }
+  combos.push(['serve', null, null], ['overhead', null, null]);
+  return combos.map(([stroke, side, spin]) => ({
+    key: labelKey(stroke, side, spin), stroke, side, spin, label: shotLabel(stroke, side, spin),
+  }));
+}
+
+const confidence = (margin, softness) => 1 / (1 + Math.exp(-Math.abs(margin) / softness));
+export const sideScore = (f) => f.x_start - f.x_end + f.x_contact;
+export const liftScore = (f, cfg = DEFAULT_CONFIG) => f.path_angle_deg + cfg.slice_finish_weight * f.y_end;
+
+function classifySpin(f, cfg) {
+  const lift = liftScore(f, cfg) - cfg.slice_max_lift;
+  if (lift < 0) return ['slice', confidence(lift, 10)];
+  const a = f.path_angle_deg;
+  if (a >= cfg.lob_min_angle && f.y_end >= cfg.lob_min_finish_height) {
+    const margin = pyMin(a - cfg.lob_min_angle, 10 * (f.y_end - cfg.lob_min_finish_height));
+    return ['lob', confidence(margin, 5)];
+  }
+  if (a >= cfg.topspin_min_angle) {
+    let margin = a - cfg.topspin_min_angle;
+    margin = a >= cfg.lob_min_angle
+      ? pyMin(margin, 10 * (cfg.lob_min_finish_height - f.y_end))
+      : pyMin(margin, cfg.lob_min_angle - a);
+    return ['topspin', pyMin(confidence(margin, 5), confidence(lift, 10))];
+  }
+  const margin = pyMin(cfg.topspin_min_angle - a, lift / 2);
+  return ['flat', confidence(margin, 5)];
+}
+
+// classify.classify_swing
+export function classifySwing(f, cfg = DEFAULT_CONFIG) {
+  if (f.contact_height_max >= cfg.overhead_min_height) {
+    return { stroke: 'overhead', side: null, spin: null,
+      confidence: confidence(f.contact_height_max - cfg.overhead_min_height, 0.15) };
+  }
+  const s = sideScore(f) - cfg.side_threshold;
+  const side = s >= 0 ? 'forehand' : 'backhand';
+  const sideConf = confidence(s, 0.4);
+  if (f.path_length <= cfg.volley_max_path) {
+    return { stroke: 'volley', side, spin: null,
+      confidence: pyMin(sideConf, confidence(cfg.volley_max_path - f.path_length, 0.2)) };
+  }
+  const [spin, spinConf] = classifySpin(f, cfg);
+  return { stroke: 'groundstroke', side, spin, confidence: pyMin(sideConf, spinConf) };
+}
+
+const fmt = (v, digits) => (finite(v) ? v.toFixed(digits) : 'nan');
+const signed = (v, digits) => (finite(v) && v >= 0 ? '+' : '') + fmt(v, digits);
+const g = (v) => String(v); // like Python's {:g} for these config values
+
+// classify.explain_swing
+export function explainSwing(f, cfg = DEFAULT_CONFIG) {
+  const h = f.contact_height_max;
+  if (h >= cfg.overhead_min_height) {
+    return [`擊球時手腕高度 ${fmt(h, 2)} ≥ ${g(cfg.overhead_min_height)} → 過頭揮拍`
+      + `（前面停頓 ${g(cfg.serve_min_gap_s)} 秒以上算發球，否則算高壓）`];
+  }
+  const steps = [`擊球時手腕高度 ${fmt(h, 2)} < ${g(cfg.overhead_min_height)} → 不是過頭揮拍`];
+  const s = sideScore(f);
+  const side = s >= cfg.side_threshold ? '正拍' : '反拍';
+  steps.push(`正反拍分數 ${signed(s, 2)}（≥ ${cfg.side_threshold} 是正拍）→ ${side}`);
+  if (f.path_length <= cfg.volley_max_path) {
+    steps.push(`揮拍長度 ${fmt(f.path_length, 2)} ≤ ${g(cfg.volley_max_path)} → 截擊（揮拍短）`);
+    return steps;
+  }
+  steps.push(`揮拍長度 ${fmt(f.path_length, 2)} > ${g(cfg.volley_max_path)} → 落地球`);
+  const lift = liftScore(f, cfg);
+  steps.push(`抬升分數 ${fmt(lift, 0)} = 揮拍角度 ${signed(f.path_angle_deg, 0)}° `
+    + `+ ${g(cfg.slice_finish_weight)} × 收拍高度 ${signed(f.y_end, 2)}`);
+  if (lift < cfg.slice_max_lift) {
+    steps.push(`抬升分數 < ${g(cfg.slice_max_lift)} → 切削（由上往下、收拍低）`);
+    return steps;
+  }
+  steps.push(`抬升分數 ≥ ${g(cfg.slice_max_lift)} → 不是切削`);
+  const [spin] = classifySpin(f, cfg);
+  const a = f.path_angle_deg;
+  if (spin === 'lob') {
+    steps.push(`揮拍角度 ${fmt(a, 0)}° ≥ ${g(cfg.lob_min_angle)}° 且收拍高度 ${fmt(f.y_end, 2)} `
+      + `≥ ${g(cfg.lob_min_finish_height)} → 高吊球（還沒用真實影片驗證）`);
+  } else if (spin === 'topspin') {
+    steps.push(`揮拍角度 ${fmt(a, 0)}° ≥ ${g(cfg.topspin_min_angle)}° → 上旋（還沒用真實影片驗證）`);
+  } else {
+    steps.push(`揮拍角度 ${fmt(a, 0)}° < ${g(cfg.topspin_min_angle)}° → 平擊（還沒用真實影片驗證）`);
+  }
+  return steps;
+}
+
+// --------------------------------------------------------------- rating
+const scale01 = (v, lo, hi) => Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100));
+
+// rating.rate_shot with only the swing speed known (no ball data yet).
+export function rateBySwing(ratio) {
+  if (ratio == null || !finite(ratio)) return { score: null, outcome: 'unknown', components: {}, tips: [] };
+  const value = scale01(ratio, 0.55, 1.3);
+  const tips = ratio < 0.8 ? ['這拍揮得比平常慢，注意揮拍完整'] : [];
+  return { score: value, outcome: 'unknown', components: { swing_speed: value }, tips };
+}
+
+const groupKey = (s) => (s.stroke === 'serve' || s.stroke === 'overhead' ? 'overhead' : `${s.stroke}:${s.side}:${s.spin}`);
+
+// pipeline._rate_by_motion: each swing against the median of the same kind of shot.
+export function rateByMotion(shots) {
+  const groups = new Map();
+  for (const s of shots) {
+    const key = groupKey(s);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s.features.peak_speed);
+  }
+  for (const s of shots) {
+    const norm = nanMedian(groups.get(groupKey(s)));
+    s.rating = rateBySwing(norm > 0 ? s.features.peak_speed / norm : null);
+  }
+}
+
+// ---------------------------------------------------------------- pipeline
+export function makeShot(index, stroke, cls, features, cfg = DEFAULT_CONFIG) {
+  return {
+    index,
+    time_s: features.contact_time_s,
+    contact_frame: features.contact_frame,
+    stroke,
+    side: cls.side,
+    spin: cls.spin,
+    key: labelKey(stroke, cls.side, cls.spin),
+    label_zh: shotLabel(stroke, cls.side, cls.spin, 'zh'),
+    label_en: shotLabel(stroke, cls.side, cls.spin, 'en'),
+    confidence: cls.confidence,
+    features,
+    reasons: explainSwing(features, cfg),
+    rating: null,
+    swing_speed_ms: null, // estimated from the swing, not measured on the ball
+    ball_speed_kmh: null,
+  };
+}
+
+// pipeline.analyze. options.orientation fixes the orientation and
+// options.view the camera angle (live analysis takes both from a longer
+// stretch than the window it analyses; undefined = estimate here).
+export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
+  const view = options.view !== undefined ? options.view
+    : cfg.view_correction !== 'off' ? estimateView(seq) : null;
+  const corrected = !!view && cfg.view_correction !== 'off'
+    && (cfg.view_correction === 'on' || needsCorrection(view, cfg));
+  const shown = cleanPose(seq, cfg);
+  const clean = corrected ? cleanPose(standardView(seq, view), cfg) : shown;
+  const motion = computeBodyMotion(clean, cfg, options.orientation || null);
+  const shots = [];
+  let previousTime = null;
+  for (const contact of detectSwings(motion, cfg)) {
+    const features = extractFeatures(motion, contact, cfg);
+    if (features.path_length < cfg.min_swing_path) continue;
+    const cls = classifySwing(features, cfg);
+    let stroke = cls.stroke;
+    if (stroke === 'overhead'
+      && (previousTime === null || features.contact_time_s - previousTime >= cfg.serve_min_gap_s)) {
+      stroke = 'serve';
+    }
+    const shot = makeShot(shots.length, stroke, cls, features, cfg);
+    shot.swing_speed_ms = wristSpeedMs(clean, motion.orientation, features, cfg);
+    shot.ball_speed_kmh = ballSpeedKmh(stroke, shot.swing_speed_ms);
+    shots.push(shot);
+    previousTime = features.contact_time_s;
+  }
+  rateByMotion(shots);
+  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected };
+}
+
+// ---------------------------------------------------------------- resampling
+// Frames from a camera or a decoded video arrive at uneven times. They are
+// put on an even time grid, interpolating only across short gaps.
+// frames: [{ t: seconds, pts: Float32Array(2 * 13) | null,
+//            world: Float32Array(3 * 13) | null (optional) }] in time order.
+export function resample(frames, fps, width, height, t0 = null, t1 = null, maxGapS = 0.25) {
+  const start = t0 ?? (frames.length ? frames[0].t : 0);
+  const stop = t1 ?? (frames.length ? frames[frames.length - 1].t : 0);
+  const n = Math.max(0, Math.floor((stop - start) * fps + 1e-9) + 1);
+  const valid = frames.filter((f) => f.pts);
+  const seq = emptySequence(n, fps, width, height, valid.some((f) => f.world));
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    const t = start + i / fps;
+    while (j + 1 < valid.length && valid[j + 1].t <= t) j++;
+    const a = valid[j];
+    const b = valid[j + 1];
+    if (!a) continue;
+    let w = null;
+    if (Math.abs(a.t - t) < 1e-6) w = 0;
+    else if (b && a.t <= t && t <= b.t && b.t - a.t <= maxGapS) w = (t - a.t) / (b.t - a.t);
+    if (w === null) continue;
+    JOINT_NAMES.forEach((name, k) => {
+      const ax = a.pts[2 * k];
+      const ay = a.pts[2 * k + 1];
+      const x = w === 0 ? ax : ax + (b.pts[2 * k] - ax) * w;
+      const y = w === 0 ? ay : ay + (b.pts[2 * k + 1] - ay) * w;
+      seq.joints[name].x[i] = x;
+      seq.joints[name].y[i] = y;
+      if (seq.world && a.world && (w === 0 || b.world)) {
+        for (const [c, axis] of ['x', 'y', 'z'].entries()) {
+          const av = a.world[3 * k + c];
+          seq.world[name][axis][i] = w === 0 ? av : av + (b.world[3 * k + c] - av) * w;
+        }
+      }
+    });
+  }
+  return seq;
+}
