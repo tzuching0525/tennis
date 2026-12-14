@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Downloaded models (fetched automatically on first use)
+models/
+
+# Videos and analysis outputs are large and personal: keep them out of git
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.npz
+outputs/
+data/
