@@ -9,6 +9,7 @@ import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
 import { PoseEngine } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
 import { BallFinder } from './core/ball.js';
+import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
 export const APP_VERSION = '0.1.0';
@@ -40,6 +41,18 @@ const settings = {
 };
 delete settings.sound;
 const saveSettings = () => store.set(SETTINGS_KEY, settings);
+// Where "上傳到 GitHub" saves the analysis data: kept apart from the settings,
+// which go into that file, so the token is never uploaded.
+const GITHUB_KEY = 'tennis-phone-github';
+const github = { repo: '', token: '', ...store.get(GITHUB_KEY, {}) };
+// Tests point the uploads at a stand-in on this computer (never elsewhere).
+const testApi = params.get('githubApi');
+const githubApi = testApi && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(testApi) ? testApi.replace(/\/$/, '') : GITHUB_API;
+function githubTarget() {
+  const repo = parseRepo(github.repo);
+  if (!repo || !github.token.trim()) throw new Error('請先到「設定」填好 GitHub 儲存庫和權杖');
+  return { api: githubApi, repo, token: github.token };
+}
 
 function analysisConfig() {
   return {
@@ -881,6 +894,26 @@ function analysisData() {
 $('video-data').addEventListener('click', () => vid.session && vid.analysed && download(
   `${stem(vid.session.name)}-analysis.json`, JSON.stringify(analysisData()), 'application/json'));
 
+// The same data into the user's GitHub repository (again after correcting
+// shots: the file is replaced).
+$('video-upload').addEventListener('click', async () => {
+  if (!vid.session || !vid.analysed) return;
+  const status = $('video-upload-status');
+  status.hidden = false;
+  status.textContent = '上傳中…';
+  $('video-upload').disabled = true;
+  try {
+    const target = githubTarget();
+    const path = uploadPath(vid.session.name, vid.session.date);
+    const out = await uploadFile(target, path, JSON.stringify(analysisData()), `Analysis of ${vid.session.name}`);
+    status.textContent = `${out.updated ? '已更新' : '已上傳'}到 ${target.repo}：${out.path}`;
+  } catch (err) {
+    status.textContent = `上傳失敗：${err && err.message ? err.message : err}`;
+  } finally {
+    $('video-upload').disabled = false;
+  }
+});
+
 // -------------------------------------------------------------------- score
 let match = null;
 
@@ -1048,6 +1081,22 @@ bindSetting('set-hand', 'hand');
 bindSetting('set-model', 'model');
 bindSetting('set-view', 'view');
 bindSetting('set-ball', 'ball');
+for (const [id, key] of [['gh-repo', 'repo'], ['gh-token', 'token']]) {
+  $(id).value = github[key];
+  $(id).addEventListener('change', () => { github[key] = $(id).value.trim(); store.set(GITHUB_KEY, github); });
+}
+$('gh-test').addEventListener('click', async () => {
+  const status = $('gh-status');
+  status.textContent = '連線中…';
+  try {
+    const target = githubTarget();
+    const info = await checkRepo(target);
+    status.textContent = info.private ? `可以連到 ${target.repo}（私人儲存庫）`
+      : `可以連到 ${target.repo}，但這是公開儲存庫：上傳的資料大家都看得到`;
+  } catch (err) {
+    status.textContent = `連不上：${err && err.message ? err.message : err}`;
+  }
+});
 bindSetting('set-sound', 'impactSound');
 bindSetting('set-voice', 'voice');
 bindSetting('set-say-speed', 'saySpeed');

@@ -82,9 +82,12 @@
         <button id="video-csv">下載 CSV</button>
         <button id="video-json">下載 JSON</button>
         <button id="video-data">下載分析資料</button>
+        <button id="video-upload">上傳到 GitHub</button>
       </div>
+      <p class="tip" id="video-upload-status" hidden></p>
       <p class="tip">橘色圓圈是 app 找到、會動的黃色點（可能是球）；「看到球」表示那一拍看到球被打出去。
-        「下載分析資料」只有骨架和黃色點的座標，沒有影像，可以用來找出判斷錯的原因。</p>
+        分析資料只有骨架和黃色點的座標，沒有影像，可以用來找出判斷錯的原因：下載，或上傳到「設定」裡的 GitHub 儲存庫。
+        改了判斷錯的拍之後再上傳一次，會蓋掉同一個檔案。</p>
     </div>
   </section>
 
@@ -148,6 +151,16 @@
       <div class="field"><label for="set-voice">每一拍唸出結果</label><input type="checkbox" id="set-voice" checked></div>
       <div class="field"><label for="set-say-speed">包含估計球速</label><input type="checkbox" id="set-say-speed" checked></div>
       <div class="field"><label for="set-say-score">包含分數</label><input type="checkbox" id="set-say-score" checked></div>
+    </div>
+    <div class="card">
+      <h2>上傳分析資料到 GitHub</h2>
+      <p class="tip">影片結果下面的「上傳到 GitHub」會把分析資料（骨架和黃色點的座標，沒有影像）存進這個儲存庫的
+        uploads 資料夾。請用<b>私人</b>儲存庫；權杖只存在這支手機上，不會被上傳。</p>
+      <div class="field"><label for="gh-repo">儲存庫<small>帳號/名稱，例如 tzuching0525/tennis-uploads</small></label>
+        <input type="text" id="gh-repo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="帳號/儲存庫"></div>
+      <div class="field"><label for="gh-token">權杖<small>只給這個儲存庫「Contents: Read and write」的 fine-grained token</small></label>
+        <input type="password" id="gh-token" autocomplete="off" placeholder="github_pat_…"></div>
+      <div class="row"><button id="gh-test">測試連線</button><span class="tip" id="gh-status"></span></div>
     </div>
     <div class="card">
       <h2>估計球速</h2>

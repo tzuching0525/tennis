@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>github</title>
+</head>
+<body>
+<!-- core/github.js against a stand-in for the GitHub API at /api on the
+     same server. Used by tests/test_phone_github.py. -->
+<pre id="report">running</pre>
+<script type="module">
+import { base64Utf8, checkRepo, parseRepo, uploadFile, uploadPath } from '../core/github.js';
+
+const api = `${location.origin}/api`;
+const report = {};
+async function failure(promise) {
+  try { await promise; return null; } catch (e) { return [e.status ?? null, e.message]; }
+}
+try {
+  report.parse = ['tzuching0525/tennis-uploads', 'https://github.com/a-b/c.d.git/', 'bad', 'a/b/c', ' x/y ']
+    .map(parseRepo);
+  report.base64 = base64Utf8('發球 ok');
+  report.path = uploadPath('IMG 1234 (2).MOV', '2026-12-15T13:37:26.160Z');
+  const good = { api, repo: 'me/up', token: ' good ' };
+  report.check = await checkRepo(good);
+  report.text = `${JSON.stringify({ name: '發球練習', n: [1.5, null] })}${'x'.repeat(300000)}`;
+  report.first = await uploadFile(good, report.path, report.text, 'one');
+  report.second = await uploadFile(good, report.path, `${report.text}!`, 'two');
+  report.badToken = await failure(uploadFile({ ...good, token: 'bad' }, 'uploads/x.json', '{}', 'm'));
+  report.missing = await failure(uploadFile({ ...good, repo: 'me/missing' }, 'uploads/x.json', '{}', 'm'));
+  report.checkMissing = await failure(checkRepo({ ...good, repo: 'me/missing' }));
+} catch (e) {
+  report.error = String(e && e.stack || e);
+}
+document.getElementById('report').textContent = JSON.stringify(report);
+document.title = 'done';
+</script>
+</body>
+</html>

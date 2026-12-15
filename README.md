@@ -83,10 +83,20 @@ tennis-ai ui --lan
 - **影片**：選相簿裡的影片（或現場拍），在手機上分析，結果和電腦版一樣有骨架、揮拍軌跡、球種、估計球速和評分；
   判斷錯的可以在列表上改，能下載 CSV／JSON。播放時橘色圓圈標出找到、會動的黃色點（可能是球），
   看到球被打出去的那一拍標「看到球」。「下載分析資料」只有骨架和黃色點的座標、沒有影像，
-  `python scripts/phone_data.py 檔案 --balls` 可以在電腦上重跑分析，找出判斷錯的原因
+  `python scripts/phone_data.py 檔案 --balls` 可以在電腦上重跑分析，找出判斷錯的原因。
+  也可以按「上傳到 GitHub」直接存進自己的私人儲存庫（設定方法見下面）
 - **計分**：計分板，支援各種賽制和復原
 - **紀錄**：每次分析的結果，可以匯出
-- **設定**：持拍手、模型（標準／快速）、視角校正、用球確認擊球、用擊球聲確認（預設關閉）、語音內容、球速校正倍率
+- **設定**：持拍手、模型（標準／快速）、視角校正、用球確認擊球、用擊球聲確認（預設關閉）、語音內容、球速校正倍率、
+  上傳分析資料的 GitHub 儲存庫
+
+上傳分析資料到 GitHub（`phone/core/github.js`）的設定：
+1. 在 GitHub 建一個**私人**儲存庫（例如 `tennis-uploads`），建立時勾選「Add a README file」
+2. Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token：
+   Repository access 選「Only select repositories」只選這個儲存庫，Permissions 的 Contents 設成「Read and write」，設定到期日
+3. 在 app 的「設定」填入儲存庫（`帳號/名稱`）和權杖，按「測試連線」
+
+權杖只存在手機上，不會寫進上傳的檔案；檔案存在儲存庫的 `uploads/`，同一次分析再上傳會蓋掉同一個檔案。
 
 ### 怎麼做到的
 
