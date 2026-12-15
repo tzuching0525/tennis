@@ -182,3 +182,19 @@ def test_evaluation_counts_missed_and_spurious():
     report = evaluate(shots[:1], truth)
     assert report.matched == 1 and len(report.missed) == 2
     assert report.recall == pytest.approx(1 / 3)
+
+
+def test_only_one_person_hits_the_ball_at_a_time():
+    from tennis_ai.pipeline import one_hit_at_a_time
+
+    def shot(t, ball):
+        return SimpleNamespace(time_s=t, ball_seen=ball)
+
+    a = [shot(1.0, True), shot(3.0, None), shot(5.0, False)]
+    b = [shot(1.1, False), shot(3.1, None), shot(5.2, True), shot(7.0, None)]
+    kept = one_hit_at_a_time([a, b], AnalysisConfig())
+    # The ball decides; without it, both stay (speeds of people of different
+    # sizes do not tell who hit it).
+    assert [s.time_s for s in kept[0]] == [1.0, 3.0]
+    assert [s.time_s for s in kept[1]] == [3.1, 5.2, 7.0]
+    assert one_hit_at_a_time([a], AnalysisConfig()) == [a]

@@ -131,6 +131,10 @@ class AnalysisConfig:
     # ball). Pro serve practice: serves called serves 31 -> 43 of 44; real play:
     # 96 -> 98 of 107 serves, but 4 instead of 2 of 14 smashes called serves.
     serve_pause_ratio: float = 0.7
+    # Several people on court: only one of them can hit the ball at a time, so
+    # a swing this close to someone else's that was seen hitting the ball is
+    # not a shot (pipeline.one_hit_at_a_time).
+    one_hit_s: float = 0.3
 
     def with_overrides(self, **overrides: object) -> AnalysisConfig:
         """Return a copy with the given (non-None) fields replaced."""

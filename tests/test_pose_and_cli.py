@@ -94,3 +94,73 @@ def test_search_tiles_cover_the_frame_and_cut_pads_with_black():
     piece = _cut(rgb, (150, -20, 80))
     assert piece.shape == (80, 80, 3)
     assert (piece[:20] == 0).all() and (piece[20:, :50] == 7).all() and (piece[20:, 50:] == 0).all()
+
+
+def _person_at(x: float, y: float, torso: float, lying: bool = False):
+    """A made-up person: shoulders above the hips (or beside them, lying)."""
+    points = np.full((33, 2), np.nan)
+    shoulders, hips = ([0.0, -1.0], [0.0, 0.0]) if not lying else ([-1.0, 0.0], [0.0, 0.0])
+    points[[11, 12]] = np.array(shoulders) * torso + [x, y] + [[-0.2 * torso, 0], [0.2 * torso, 0]]
+    points[[23, 24]] = np.array(hips) * torso + [x, y] + [[-0.15 * torso, 0], [0.15 * torso, 0]]
+    points[[0, 27, 28]] = [[x, y - 1.4 * torso], [x - 5, y + 1.6 * torso], [x + 5, y + 1.6 * torso]]
+    return points, np.full(33, 0.9), np.full((33, 3), np.nan)
+
+
+def test_people_found_by_the_search_are_standing_whole_people():
+    from tennis_ai.video import _whole_person
+
+    assert _whole_person(_person_at(500, 400, 40), None)
+    assert _whole_person(_person_at(500, 400, 40), (400, 300, 200))
+    # A shadow on the ground, a piece of someone big, someone outside the tile.
+    assert not _whole_person(_person_at(500, 400, 40, lying=True), None)
+    assert not _whole_person(_person_at(500, 400, 90), (400, 300, 200))
+    assert not _whole_person(_person_at(900, 400, 40), (400, 300, 200))
+    unseen = _person_at(500, 400, 40)
+    assert not _whole_person((unseen[0], np.full(33, 0.2), unseen[2]), None)
+
+
+def test_the_tracker_keeps_numbers_and_counts_people():
+    from tennis_ai.video import CONFIRM_FRAMES, FORGET_AFTER_S, PeopleTracker
+
+    tracker = PeopleTracker(1280, 720)
+    follow, search = tracker.plan(0.0, everywhere=True)
+    assert follow == [] and search[0] is None and len(search) > 10  # everywhere at the start
+    a, b = _person_at(300, 500, 70), _person_at(900, 300, 30)
+    here = dict(tracker.update(0.0, {}, [(None, a), ((700, 100, 400), b), ((750, 150, 400), b)]))
+    # b was found in two tiles, so first.
+    assert here[1] is b and here[2] is a
+    assert tracker.confirmed() == []  # found by the search only
+    slot = {tr.number: tr.slot for tr in tracker.followed()}
+    t = 0.0
+    for _ in range(CONFIRM_FRAMES):
+        t += 1 / 30
+        follow, _ = tracker.plan(t)
+        assert len(follow) == 2
+        # a's crop has b in it too: b is still b.
+        here = dict(tracker.update(t, {slot[2]: [b, a], slot[1]: [b]}, []))
+        assert here[1] is b and here[2] is a
+    assert tracker.confirmed() == [1, 2]
+    # b is missed for a while: no longer followed ...
+    while t < 0.2 + FORGET_AFTER_S:
+        t += 1 / 30
+        tracker.plan(t)
+        tracker.update(t, {slot[2]: [a]}, [])
+    assert [tr.number for tr in tracker.followed()] == [2]
+    # ... and found again a little further on, with the same number.
+    t += 1.0
+    _, search = tracker.plan(t)
+    moved = _person_at(960, 310, 32)
+    assert [n for n, _ in tracker.update(t, {}, [(search[0], moved)])] == [1]
+    # Someone new of another size there is someone else.
+    t += 0.1
+    tracker.plan(t)
+    assert [n for n, _ in tracker.update(t, {}, [(None, _person_at(600, 200, 12))])] == [3]
+
+
+def test_people_on_court_leave_out_those_passing_by():
+    from tennis_ai.video import _people_on_court
+
+    people = [(1, [50.0] * 300), (2, [20.0] * 280), (3, [120.0] * 40), (4, [90.0] * 20)]
+    # 4 was seen for 0.67 s; 3 for 13% of the time 1 was. 1 x 50 > 2 x 20.
+    assert _people_on_court(people, 1 / 30) == [1, 2]
+    assert _people_on_court([], 1 / 30) == []

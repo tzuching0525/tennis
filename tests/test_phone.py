@@ -2,7 +2,8 @@
 
 The JavaScript port runs in a headless Chromium browser (Edge or Chrome) on
 the same pose sequences as tennis_ai.pipeline.analyze, and every shot is
-compared; so are the crop helpers of video.py and the match scoring.
+compared; so are the crop helpers and the people tracker of video.py and
+the match scoring.
 Skipped when no such browser is installed.
 """
 
@@ -18,6 +19,7 @@ import threading
 from dataclasses import asdict
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,7 +27,7 @@ from browser_page import page_result
 
 from tennis_ai import ball, sound, video
 from tennis_ai.config import AnalysisConfig
-from tennis_ai.pipeline import analyze
+from tennis_ai.pipeline import analyze, one_hit_at_a_time
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.scoring import Match, MatchFormat
 from tennis_ai.synthetic import (
@@ -157,6 +159,7 @@ def run_parity(
     files: list[dict] | None = None,
     boxes: list[dict] | None = None,
     blobs: list[dict] | None = None,
+    people: dict | None = None,
 ) -> dict:
     """Run phone/tests/parity.html on the cases; returns its report.
 
@@ -171,6 +174,7 @@ def run_parity(
         "files": files or [],
         "boxes": boxes or [],
         "blobs": blobs or [],
+        "people": people or {"trackers": [], "on_court": [], "one_hit": []},
     }
     fixtures.write_text(json.dumps(data), encoding="utf-8")
 
@@ -395,6 +399,171 @@ def _crop_cases() -> list[dict]:
     return _clean(out)
 
 
+def _standing_pose() -> np.ndarray:
+    """A standing person's 33 landmarks: hips at the origin, torso length 1."""
+    seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], seed=1)
+    kp = seq.keypoints[0]
+    hips = (kp[LANDMARKS["left_hip"]] + kp[LANDMARKS["right_hip"]]) / 2
+    return (kp - hips) / video._torso_size(kp)
+
+
+class _Scene:
+    """People moving about a 1280 x 720 frame, and a pretend pose model: it
+    finds whoever is in the region asked about and big enough in it, now and
+    then misses someone, and finds pieces of a big person in small tiles."""
+
+    W, H = 1280, 720
+
+    def __init__(self, seed: int) -> None:
+        self.rng = np.random.default_rng(seed)
+        self.pose = _standing_pose()
+        # torso px, position at time 0, px/s, seconds on screen, seconds hidden
+        self.people = [
+            {"torso": 80.0, "at": (300, 520), "v": (60, 0), "on": (0, 9), "hidden": (1.5, 2.3)},
+            {"torso": 36.0, "at": (700, 330), "v": (80, 5), "on": (0, 9), "hidden": None},
+            {"torso": 20.0, "at": (500, 200), "v": (40, 0), "on": (0, 9), "hidden": None},
+            {"torso": 40.0, "at": (1500, 385), "v": (-150, 0), "on": (1, 9), "hidden": None},
+            # A shadow on the ground: the shape of a person, lying.
+            {
+                "torso": 30.0,
+                "at": (700, 620),
+                "v": (0, 0),
+                "on": (0, 9),
+                "hidden": None,
+                "lying": True,
+            },
+        ]
+
+    def where(self, q: dict, t: float) -> tuple[float, float]:
+        return q["at"][0] + q["v"][0] * t, q["at"][1] + q["v"][1] * t
+
+    def person(self, q: dict, t: float) -> video.Person:
+        pose = self.pose[:, ::-1] * [-1, 1] if q.get("lying") else self.pose
+        noise = self.rng.normal(0, 0.02, pose.shape)
+        points = np.array(self.where(q, t)) + (pose + noise) * q["torso"]
+        return points, np.full(33, 0.9), np.full((33, 3), np.nan)
+
+    def detect(self, t: float, region: video.Box | None, most: int) -> list[video.Person]:
+        x0, y0, w, h = (
+            (0, 0, self.W, self.H) if region is None else (*region[:2], region[2], region[2])
+        )
+        out = []
+        for q in self.people:
+            hidden = q["hidden"] and q["hidden"][0] <= t <= q["hidden"][1]
+            cx, cy = self.where(q, t)
+            if hidden or not q["on"][0] <= t <= q["on"][1]:
+                continue
+            if not (x0 <= cx < x0 + w and y0 <= cy < y0 + h) or q["torso"] < 0.04 * max(w, h):
+                continue
+            if self.rng.random() < 0.05:
+                continue
+            out.append(self.person(q, t))
+            big = q["torso"] > 0.4 * w
+            if region is not None and big:  # a piece of them, as big as the tile
+                piece = self.pose * 0.5 * w + [x0 + w / 2, y0 + h / 2]
+                out.append((piece, np.full(33, 0.8), np.full((33, 3), np.nan)))
+        out.sort(key=lambda p: -video._torso_size(p[0]))
+        return out[:most]
+
+
+def _person_json(person: video.Person) -> dict:
+    return {"points": person[0].ravel().tolist(), "visibility": person[1].tolist()}
+
+
+def _tracker_case(seed: int, frames: int = 120) -> dict:
+    """The tracker's plan, what the pretend model found and the people of each
+    frame, for the phone to replay."""
+    scene = _Scene(seed)
+    tracker = video.PeopleTracker(scene.W, scene.H)
+    out = []
+    for k in range(frames):
+        t = k / 30
+        follow, search = tracker.plan(t, everywhere=k == 0)
+        followed = {slot: scene.detect(t, box, video.FOLLOW_POSES) for slot, box in follow}
+        found = [(r, p) for r in search for p in scene.detect(t, r, video.MAX_PEOPLE)]
+        here = tracker.update(t, followed, found)
+        out.append(
+            {
+                "t": t,
+                "follow": follow,
+                "search": search,
+                "followed": [
+                    [slot, [_person_json(p) for p in ps]] for slot, ps in followed.items()
+                ],
+                "found": [[r, _person_json(p)] for r, p in found],
+                "out": [[n, p[0].ravel().tolist()] for n, p in here],
+            }
+        )
+    return {"width": scene.W, "height": scene.H, "frames": out, "confirmed": tracker.confirmed()}
+
+
+def _people_cases() -> dict:
+    trackers = [_tracker_case(seed) for seed in (1, 2)]
+    rng = np.random.default_rng(23)
+    on_court = []
+    for _ in range(20):
+        people = [
+            (int(n), [float(x) for x in rng.uniform(10, 120, rng.integers(1, 200))])
+            for n in rng.permutation(6)[: rng.integers(0, 6)] + 1
+        ]
+        dt = float(rng.choice([1 / 30, 1 / 15]))
+        on_court.append(
+            {
+                "people": [{"number": n, "sizes": xs} for n, xs in people],
+                "dt": dt,
+                "expected": video._people_on_court(people, dt),
+            }
+        )
+    one_hit = []
+    cfg = AnalysisConfig()
+    for _ in range(20):
+        shots = [
+            [
+                SimpleNamespace(time_s=float(t), ball_seen=[True, False, None][rng.integers(0, 3)])
+                for t in np.sort(rng.uniform(0, 6, rng.integers(0, 6)))
+            ]
+            for _ in range(rng.integers(1, 5))
+        ]
+        kept = one_hit_at_a_time(shots, cfg)
+        one_hit.append(
+            {
+                "shots": [[{"t": s.time_s, "ball": s.ball_seen} for s in mine] for mine in shots],
+                "expected": [
+                    [mine.index(s) for s in k] for mine, k in zip(shots, kept, strict=True)
+                ],
+            }
+        )
+    return _clean({"trackers": trackers, "on_court": on_court, "one_hit": one_hit})
+
+
+def test_the_tracker_follows_everyone_in_the_scene():
+    """The pretend scene has what the phone's replay should cover: everyone
+    found, the hidden one keeping their number, the shadow and the pieces of
+    the big one never counted, someone walking in."""
+    case = _tracker_case(1)
+    numbers = {n for f in case["frames"] for n, _ in f["out"]}
+    assert case["confirmed"] == sorted(numbers) and len(numbers) == 4
+    scene = _Scene(1)
+
+    def who(t: float, points: list[float]) -> int:
+        hips = np.array(points).reshape(33, 2)[[23, 24]].mean(axis=0)  # where() is the hips
+        return int(np.argmin([np.hypot(*(hips - scene.where(q, t))) for q in scene.people]))
+
+    seen = {}
+    for f in case["frames"]:
+        for n, points in f["out"]:
+            seen.setdefault(n, set()).add(who(f["t"], points))
+    assert all(len(people) == 1 for people in seen.values()), seen
+    assert sorted(q for people in seen.values() for q in people) == [0, 1, 2, 3]
+    big = next(n for n, people in seen.items() if people == {0})
+    before = [f["t"] for f in case["frames"] if any(n == big for n, _ in f["out"]) and f["t"] < 1.5]
+    after = [f["t"] for f in case["frames"] if any(n == big for n, _ in f["out"]) and f["t"] > 2.3]
+    assert before and after  # hidden for 0.8 s, then the same number again
+    walked_in = next(n for n, people in seen.items() if people == {3})
+    first = min(f["t"] for f in case["frames"] if any(n == walked_in for n, _ in f["out"]))
+    assert first >= 1.0
+
+
 def _box_json(box: ball.Box | None) -> dict | None:
     if box is None:
         return None
@@ -609,6 +778,7 @@ def test_phone_matches_python(tmp_path):
     sounds = _sound_cases()
     files = _sound_files(tmp_path)
     blobs = _blob_cases()
+    people = _people_cases()
     report = run_parity(
         cases,
         find_browser(),
@@ -619,6 +789,7 @@ def test_phone_matches_python(tmp_path):
         files,
         _ball_box_cases(),
         blobs,
+        people,
     )
     assert "error" not in report, report.get("error")
     assert report["cases"] == len(cases)
@@ -631,6 +802,13 @@ def test_phone_matches_python(tmp_path):
     assert [len(f["impacts"] or []) for f in files] in ([], [3, 3, 3, 0])
     assert report["boxes"] == 40 and report["boxFailures"] == []
     assert report["blobs"] == len(blobs) and report["blobFailures"] == []
+    assert report["trackers"] == 2 and report["trackerFailures"] == []
+    assert report["onCourt"] == 20 and report["onCourtFailures"] == []
+    assert report["oneHit"] == 20 and report["oneHitFailures"] == []
+    # The checks are not trivial: people left out, swings dropped.
+    assert any(len(c["expected"]) < len(c["people"]) for c in people["on_court"])
+    dropped = [sum(map(len, c["shots"])) - sum(map(len, c["expected"])) for c in people["one_hit"]]
+    assert any(dropped) and not all(dropped)
     # The regions hold the ball, and the blurred one is found only by how it changed.
     assert [len(b["blobs"]) for b in blobs] == [3, 3]
     assert [len(b["blobs_moved"]) for b in blobs] == [4, 4]

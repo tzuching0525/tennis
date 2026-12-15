@@ -3,10 +3,10 @@
 // on the phone; nothing is uploaded.
 
 import {
-  DEFAULT_CONFIG, JOINT_NAMES, SKELETON_EDGES, analyze, labelOptions, resample,
+  DEFAULT_CONFIG, JOINT_NAMES, SKELETON_EDGES, analyze, labelOptions, oneHitAtATime, resample,
 } from './core/analysis.js';
 import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
-import { PoseEngine } from './core/pose-engine.js';
+import { MIN_BALL_TORSO_PX, PoseEngine, peopleOnCourt, torsoSize } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
 import { BallFinder } from './core/ball.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
@@ -68,6 +68,12 @@ const NOT_A_SHOT = 'none';
 const LABELS = labelOptions();
 const labelOf = (key) => (key === NOT_A_SHOT ? '不是擊球' : (LABELS.find((o) => o.key === key) || {}).label || key);
 
+// Everyone on court is analysed (up to 4): player 1 is the one who looks
+// largest (nearest the camera) in a video, the first one found live.
+const PLAYER_COLORS = ['#3ee07a', '#4cc9f0', '#ff9f1c', '#f15bb5'];
+const playerColor = (p) => PLAYER_COLORS[(p - 1) % PLAYER_COLORS.length];
+const playerName = (p) => `球員${p}`;
+
 // Estimated ball speed as shown: the player's own correction applied.
 const shownSpeed = (shot) => (shot.ball_speed_kmh == null ? null : shot.ball_speed_kmh * settings.speedScale);
 const fmt = (v, digits = 0) => (v == null || !Number.isFinite(v) ? '—' : v.toFixed(digits));
@@ -126,11 +132,13 @@ function fitCanvas(canvas, vw, vh) {
 const EDGE_INDEX = SKELETON_EDGES.map(([a, b]) => [JOINT_NAMES.indexOf(a), JOINT_NAMES.indexOf(b)]);
 
 // joints: (k) => [x, y] in video pixels or null, k indexing JOINT_NAMES.
-function drawSkeleton(view, joint, color = '#3ee07a') {
+// label: drawn above the head (the player's number when there are several).
+function drawSkeleton(view, joint, color = '#3ee07a', label = '') {
   const { ctx, s, x0, y0, w } = view;
   ctx.strokeStyle = color;
   ctx.lineWidth = Math.max(2, w / 260);
   ctx.lineCap = 'round';
+  let top = null;
   for (const [a, b] of EDGE_INDEX) {
     const pa = joint(a);
     const pb = joint(b);
@@ -139,6 +147,18 @@ function drawSkeleton(view, joint, color = '#3ee07a') {
     ctx.moveTo(x0 + pa[0] * s, y0 + pa[1] * s);
     ctx.lineTo(x0 + pb[0] * s, y0 + pb[1] * s);
     ctx.stroke();
+    for (const q of [pa, pb]) if (!top || q[1] < top[1]) top = q;
+  }
+  const head = joint(0);
+  if (label && (head || top)) {
+    const [hx, hy] = head || top;
+    ctx.font = `bold ${Math.max(13, w / 40)}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+    ctx.strokeText(label, x0 + hx * s, y0 + hy * s - 10);
+    ctx.fillStyle = color;
+    ctx.fillText(label, x0 + hx * s, y0 + hy * s - 10);
   }
 }
 
@@ -160,12 +180,12 @@ function drawPath(view, points, contact = null) {
   }
 }
 
-function showBanner(el, shot) {
+function showBanner(el, shot, p = null) {
   if (!shot) { el.hidden = true; return; }
   el.hidden = false;
   const speed = shownSpeed(shot);
   const score = shot.rating && shot.rating.score;
-  el.replaceChildren(shot.label_zh);
+  el.replaceChildren(p ? `${playerName(p)} ${shot.label_zh}` : shot.label_zh);
   const small = document.createElement('small');
   small.textContent = [speed != null ? `約 ${fmt(speed)} km/h` : '', score != null ? `${fmt(score)} 分` : '']
     .filter(Boolean).join(' · ');
@@ -233,9 +253,10 @@ function saveSession(session) {
   store.set(SESSIONS_KEY, all.slice(0, 100));
 }
 
-function sessionShot(shot) {
+function sessionShot(shot, p = 1) {
   return {
     t: Math.round(shot.time_s * 100) / 100,
+    p,
     key: shot.key,
     label: shot.label_zh,
     speed: shot.ball_speed_kmh == null ? null : Math.round(shownSpeed(shot)),
@@ -306,11 +327,19 @@ function renderSummary(el, shots, extra = '') {
 }
 
 // One shot as a list row; onFix(key) when the player corrects the label.
-function shotRow(shot, { onFix, onClick } = {}) {
+// players: how many there are (the row says whose shot it is when more than one).
+function shotRow(shot, { onFix, onClick, players = 1 } = {}) {
   const li = document.createElement('li');
   const time = document.createElement('span');
   time.className = 'time';
   time.textContent = `${shot.t.toFixed(1)}s`;
+  if (players > 1 && shot.p) {
+    const tag = document.createElement('small');
+    tag.className = 'player-tag';
+    tag.style.background = playerColor(shot.p);
+    tag.textContent = playerName(shot.p);
+    time.prepend(tag);
+  }
   if (shot.ball) {
     const tag = document.createElement('small');
     tag.className = 'ball-tag';
@@ -351,9 +380,11 @@ function shotRow(shot, { onFix, onClick } = {}) {
 }
 
 // --------------------------------------------------------------------- live
+// Each person on court gets a LiveAnalyzer once the tracker counts them as a
+// person (players: number -> { p, analyzer }).
 const live = {
-  running: false, stream: null, analyzer: null, engine: null, session: null,
-  frames: 0, found: 0, last: null, lastShot: null, lastShotAt: -Infinity, fpsTimes: [],
+  running: false, stream: null, engine: null, session: null, players: new Map(), t0: null,
+  frames: 0, found: 0, last: [], lastShot: null, lastShotP: null, lastShotAt: -Infinity, fpsTimes: [],
 };
 
 async function startLive() {
@@ -374,6 +405,7 @@ async function startLive() {
     $('live-status').textContent = '模型載入中…';
     live.engine = await getEngine();
     live.engine.reset();
+    $('live-status').textContent = '尋找場上的人…';
   } catch (err) {
     stopStream();
     $('live-start').disabled = false;
@@ -383,14 +415,12 @@ async function startLive() {
   }
   const cam = $('camera');
   live.running = true;
-  live.frames = 0; live.found = 0; live.last = null; live.lastShot = null; live.fpsTimes = [];
+  live.frames = 0; live.found = 0; live.last = []; live.lastShot = null; live.fpsTimes = [];
+  live.players = new Map(); live.t0 = null;
   live.session = {
-    id: `live-${Date.now()}`, kind: 'live', name: '即時分析', date: new Date().toISOString(), shots: [], view: null,
+    id: `live-${Date.now()}`, kind: 'live', name: '即時分析', date: new Date().toISOString(), shots: [], view: null, players: 0,
   };
   live.started = performance.now();
-  live.analyzer = new LiveAnalyzer({
-    cfg: analysisConfig(), width: cam.videoWidth, height: cam.videoHeight, onShot: onLiveShot,
-  });
   $('live-start').hidden = true;
   $('live-start').disabled = false;
   $('live-stop').hidden = false;
@@ -406,20 +436,40 @@ function requestFrame(video, fn) {
   else requestAnimationFrame((now) => fn(now, null));
 }
 
+function livePlayer(number) {
+  let entry = live.players.get(number);
+  if (!entry) {
+    const cam = $('camera');
+    entry = { p: live.players.size + 1, analyzer: null };
+    entry.analyzer = new LiveAnalyzer({
+      cfg: analysisConfig(), width: cam.videoWidth, height: cam.videoHeight,
+      onShot: (shot) => onLiveShot(entry, shot),
+    });
+    live.players.set(number, entry);
+  }
+  return entry;
+}
+
 function onLiveFrame(now) {
   if (!live.running) return;
   const cam = $('camera');
   const t = now / 1000;
-  let r = null;
+  if (live.t0 === null) live.t0 = t;
+  let found = [];
   try {
-    r = live.engine.detect(cam, cam.videoWidth, cam.videoHeight, t);
+    found = live.engine.detect(cam, cam.videoWidth, cam.videoHeight, t);
   } catch (err) {
     console.error(err);
   }
   live.frames++;
-  if (r) live.found++;
-  live.last = r;
-  live.analyzer.push(t, r ? r.joints : null, r ? r.world : null);
+  if (found.length) live.found++;
+  live.last = found;
+  const people = new Set(live.engine.tracker ? live.engine.tracker.confirmed() : []);
+  for (const person of found) if (people.has(person.number)) livePlayer(person.number);
+  for (const [number, entry] of live.players) {
+    const person = found.find((q) => q.number === number);
+    entry.analyzer.push(t, person ? person.joints : null, person ? person.world : null);
+  }
   live.fpsTimes.push(now);
   while (live.fpsTimes.length && live.fpsTimes[0] < now - 2000) live.fpsTimes.shift();
   drawLive(t);
@@ -429,34 +479,52 @@ function onLiveFrame(now) {
 function drawLive(t) {
   const cam = $('camera');
   const view = fitCanvas($('live-overlay'), cam.videoWidth, cam.videoHeight);
-  const r = live.last;
-  if (r) {
-    drawSkeleton(view, (k) => [r.joints[2 * k], r.joints[2 * k + 1]]);
+  const several = live.players.size > 1;
+  for (const r of live.last) {
+    const entry = live.players.get(r.number);
+    const color = entry ? playerColor(entry.p) : 'rgba(255, 255, 255, 0.5)';
+    drawSkeleton(view, (k) => [r.joints[2 * k], r.joints[2 * k + 1]], color, entry && several ? String(entry.p) : '');
   }
   const shot = live.lastShot;
   const recent = shot && t - live.lastShotAt < 2.5;
   if (recent && shot.wrist) drawPath(view, shot.wrist);
-  showBanner($('live-banner'), recent ? shot : null);
+  showBanner($('live-banner'), recent ? shot : null, recent && several ? live.lastShotP : null);
   const fps = live.fpsTimes.length / 2;
-  const a = live.analyzer;
+  const first = [...live.players.values()][0];
+  const a = first && first.analyzer;
   const where = a && a.view ? ` · ${a.viewCorrected ? '視角已校正' : '視角正常'}` : '';
-  $('live-status').textContent = r ? `偵測中 ${fps.toFixed(0)} fps${where}` : `找不到球員 · ${fps.toFixed(0)} fps`;
+  const n = live.last.length;
+  $('live-status').textContent = n ? `偵測中 ${n} 人 · ${fps.toFixed(0)} fps${where}` : `找不到人 · ${fps.toFixed(0)} fps`;
 }
 
-function onLiveShot(shot, all) {
+function onLiveShot(entry, shot) {
+  // Only one person hits the ball at a time: a swing with someone else's
+  // likelier hit this close is not a shot (one said already stays said).
+  const everyone = [...live.players.values()];
+  const kept = oneHitAtATime(everyone.map((e) => e.analyzer.shots), analysisConfig());
+  if (!kept[everyone.indexOf(entry)].includes(shot)) return;
   live.lastShot = shot;
-  live.lastShotAt = live.analyzer.lastUpdate; // when it is announced, 1.6 s after contact
-  shot.t = shot.time_s - live.analyzer.start;
-  say(shotSpeech(shot));
-  // Earlier scores move a little as the player's own norm builds up.
-  live.session.shots = all.map((s) => ({ ...sessionShot(s), t: Math.round((s.time_s - live.analyzer.start) * 100) / 100 }));
-  live.session.view = describeView(live.analyzer.view, live.analyzer.viewCorrected);
+  live.lastShotP = entry.p;
+  live.lastShotAt = entry.analyzer.lastUpdate; // when it is announced, 1.6 s after contact
+  shot.t = shot.time_s - live.t0;
+  say((live.players.size > 1 ? `${playerName(entry.p)}，` : '') + shotSpeech(shot));
+  // Earlier scores move a little as the player's own norm builds up; the
+  // corrections made meanwhile are kept.
+  const fixed = new Map(live.session.shots.filter((s) => s.fixed).map((s) => [`${s.p}:${s.t}`, s.fixed]));
+  live.session.shots = everyone.flatMap((e, k) => kept[k].map((s) => {
+    const row = { ...sessionShot(s, e.p), t: Math.round((s.time_s - live.t0) * 100) / 100 };
+    row.fixed = fixed.get(`${row.p}:${row.t}`) || null;
+    return row;
+  })).sort((x, y) => x.t - y.t);
+  live.session.players = live.players.size;
+  live.session.view = describeView(entry.analyzer.view, entry.analyzer.viewCorrected);
   renderLiveShots();
 }
 
 function renderLiveShots() {
   const list = $('live-shots');
   list.replaceChildren(...live.session.shots.slice().reverse().map((s) => shotRow(s, {
+    players: live.session.players,
     onFix: () => { if (!live.running) saveSession(live.session); },
   })));
 }
@@ -471,7 +539,7 @@ function stopLive() {
   if (!live.running) return;
   live.running = false;
   const end = performance.now() / 1000;
-  live.analyzer.finish(end);
+  for (const entry of live.players.values()) entry.analyzer.finish(end);
   stopStream();
   keepAwake(false);
   $('live-stop').hidden = true;
@@ -482,13 +550,23 @@ function stopLive() {
   const s = live.session;
   s.duration_s = Math.round(end - (live.started / 1000));
   s.detected = live.frames ? live.found / live.frames : 0;
+  s.players = live.players.size;
   if (s.shots.length) saveSession(s);
   $('live-summary').hidden = false;
-  const found = `找到球員的畫面 ${Math.round(100 * s.detected)}%`;
-  renderSummary($('live-summary'), s.shots, [s.view, found].filter(Boolean).join('；'));
+  const found = `找到人的畫面 ${Math.round(100 * s.detected)}%`;
+  const people = s.players > 1 ? `共 ${s.players} 人：${playerCounts(s.shots, s.players)}` : '';
+  renderSummary($('live-summary'), s.shots, [people, s.view, found].filter(Boolean).join('；'));
   renderLiveShots();
   reportTest({ mode: 'live', frames: live.frames, found: live.found, delegate: live.engine.delegate,
-    view: s.view, shots: s.shots });
+    view: s.view, players: s.players, shots: s.shots });
+}
+
+// "球員1 12 拍、球員2 8 拍"
+function playerCounts(shots, players) {
+  const real = shots.filter((s) => (s.fixed || s.key) !== NOT_A_SHOT);
+  const out = [];
+  for (let p = 1; p <= players; p++) out.push(`${playerName(p)} ${real.filter((s) => (s.p || 1) === p).length} 拍`);
+  return out.join('、');
 }
 
 $('live-start').addEventListener('click', startLive);
@@ -499,8 +577,9 @@ document.addEventListener('visibilitychange', () => {
 
 // -------------------------------------------------------------------- video
 const vid = {
-  result: null, shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false,
-  analysed: null, // { w, h, fps, duration, frames, balls }: what the analysis saw, for the ball marks and the data file
+  players: [], // { p, number, result, found, balls }: player 1 the largest
+  shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false, filter: 0,
+  analysed: null, // { w, h, fps, duration, frames }: what the analysis saw, for the ball marks and the data file
 };
 
 function showError(id, err) {
@@ -523,6 +602,7 @@ async function analyzeVideoFile(file) {
   player.src = vid.url;
   player.muted = true;
   player.controls = false;
+  vid.players = [];
   keepAwake(true);
   try {
     const engine = await getEngine();
@@ -536,18 +616,31 @@ async function analyzeVideoFile(file) {
     // The soundtrack is read alongside (it takes a second or two).
     const heard = settings.impactSound ? videoImpacts(file).catch((err) => { console.warn(err); return null; })
       : Promise.resolve(null);
-    const balls = settings.ball ? ballFinder(player) : null;
-    const { frames, frameInterval } = await decodePoses(player, engine, balls);
+    const started = performance.now();
+    const { frames, frameInterval, balls } = await decodePoses(player, engine, settings.ball ? () => ballFinder(player) : null);
+    vid.timing = { ...engine.stats, totalMs: performance.now() - started, duration: player.duration };
     const w = player.videoWidth; const h = player.videoHeight;
     // At most ANALYSIS_FPS, as the Python web page does (and as the learned
     // models were trained).
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
-    const seq = resample(frames, fps, w, h, 0, player.duration);
-    const ballFrames = balls && balls.finish();
-    const result = analyze(seq, analysisConfig(), { impacts: await heard, balls: ballFrames });
-    vid.analysed = { w, h, fps, duration: player.duration, frames, balls: ballFrames };
-    showVideoResult(file.name, result, frames);
-    return { result, frames, balls: ballFrames };
+    const impacts = await heard;
+    const players = peopleIn(frames, engine, frameInterval).map((number, k) => {
+      const own = frames.map((f) => {
+        const q = f.people.find((x) => x.number === number);
+        return { t: f.t, pts: q ? q.pts : null, world: q ? q.world : null };
+      });
+      const seq = resample(own, fps, w, h, 0, player.duration);
+      const ballFrames = balls.has(number) ? balls.get(number).finish() : null;
+      const result = analyze(seq, analysisConfig(), { impacts, balls: ballFrames });
+      const found = frames.length ? own.filter((f) => f.pts).length / frames.length : 0;
+      return { p: k + 1, number, result, found, balls: ballFrames };
+    });
+    // Only one person hits the ball at a time.
+    const kept = oneHitAtATime(players.map((pl) => pl.result.shots), analysisConfig());
+    players.forEach((pl, k) => { pl.result.shots = kept[k]; });
+    vid.analysed = { w, h, fps, duration: player.duration, frames };
+    showVideoResult(file.name, players, frames);
+    return { players, frames };
   } catch (err) {
     showError('video-error', err);
     return { error: String(err && err.message ? err.message : err) };
@@ -557,6 +650,23 @@ async function analyzeVideoFile(file) {
   }
 }
 
+// The numbers of the people on court (video.people_on_court): those the
+// tracker counted as people, found for at least MIN_PERSON_S and at least
+// MIN_PRESENCE of the time the most seen one was (not someone passing by);
+// the most seen and largest first.
+function peopleIn(frames, engine, dt) {
+  const counted = new Set(engine.tracker ? engine.tracker.confirmed() : []);
+  const sizes = new Map();
+  for (const f of frames) {
+    for (const q of f.people) {
+      if (!counted.has(q.number)) continue;
+      if (!sizes.has(q.number)) sizes.set(q.number, []);
+      sizes.get(q.number).push(torsoSize(q.points));
+    }
+  }
+  return peopleOnCourt([...sizes.entries()].map(([number, xs]) => ({ number, frames: xs.length, sizes: xs })), dt);
+}
+
 function seekTo(player, t) {
   return new Promise((resolve) => {
     player.onseeked = () => { player.onseeked = null; resolve(); };
@@ -564,7 +674,7 @@ function seekTo(player, t) {
   });
 }
 
-// Looks for the ball around the player in the frames the pose model gets
+// Looks for the ball around a player in the frames the pose model gets
 // (ball.js): the region is drawn from the video, scaled down, on a canvas.
 function ballFinder(player) {
   const canvas = document.createElement('canvas');
@@ -576,48 +686,73 @@ function ballFinder(player) {
   });
 }
 
-// Plays the video (slowly enough for the pose model) and finds the player in
+// Plays the video (slowly enough for the pose model) and finds everyone in
 // the frames it gets, at most ANALYSIS_FPS a second of video, then goes back
 // for those it missed. Seeking is slow on a phone, so the playback rate is set
 // for the pose model to keep up and few frames need it.
-// balls (a BallFinder or null) is given the frames in time order: those
-// filled in afterwards are skipped by it, except at the end.
-// Returns { frames: [{ t, pts, world }] in time order, frameInterval: s }.
-async function decodePoses(player, engine, balls = null) {
+// makeBalls (null, or () => a BallFinder) gives each person a ball finder,
+// which is given the frames in time order: those filled in afterwards are
+// skipped by it.
+// Returns { frames: [{ t, people: [{ number, pts, world, points }] }] in time
+// order, frameInterval: s, balls: Map number -> BallFinder }.
+async function decodePoses(player, engine, makeBalls = null) {
   const frames = [];
+  const balls = new Map();
   const w = player.videoWidth; const h = player.videoHeight;
   const duration = player.duration;
-  let cost = 0.05; // seconds per detection, averaged
-  const detectAt = (t, withBall = true) => {
+  let cost = 0.05; // seconds per frame, averaged
+  const detectAt = (t, { withBall = true, search = true } = {}) => {
     const start = performance.now();
-    const r = engine.detect(player, w, h, t);
-    if (balls && withBall) balls.add(t, r ? r.points : null);
+    const found = engine.detect(player, w, h, t, { search });
+    if (makeBalls && withBall) {
+      const clock = performance.now();
+      for (const q of found) if (!balls.has(q.number)) balls.set(q.number, makeBalls());
+      for (const [number, finder] of balls) {
+        const q = found.find((x) => x.number === number);
+        finder.add(t, q && torsoSize(q.points) >= MIN_BALL_TORSO_PX ? q.points : null);
+      }
+      engine.stats.ballMs = (engine.stats.ballMs || 0) + performance.now() - clock;
+    }
     cost = 0.8 * cost + 0.2 * ((performance.now() - start) / 1000);
-    return { t, pts: r ? r.joints : null, world: r ? r.world : null };
+    return { t, people: found.map((q) => ({ number: q.number, pts: q.joints, world: q.world, points: q.points })) };
   };
   const progress = (fraction, text) => {
     $('video-bar').value = fraction;
-    $('video-progress-text').textContent = `${text} ${Math.round(100 * fraction)}%`;
+    const people = engine.count ? ` · 場上 ${engine.count} 人` : '';
+    $('video-progress-text').textContent = `${text}${people} ${Math.round(100 * fraction)}%`;
   };
 
   // The first run on the GPU compiles its shaders and can take seconds:
-  // do it before playing, or the start of the video goes by unanalysed.
+  // do it before playing, or the start of the video goes by unanalysed. Then
+  // the first frame is searched all over: who is on court.
+  const clock = performance.now();
   await seekTo(player, 0);
-  detectAt(0, false);
+  engine.warmUp(player, w, h);
   engine.reset();
+  const warmed = performance.now();
+  $('video-progress-text').textContent = '尋找場上的人…';
+  frames.push(detectAt(0));
+  progress(0, '分析中…');
+  const scanned = performance.now();
 
   // The video's frame interval: time between callbacks over the number of
   // frames shown in between (callbacks skip frames when detection is slow).
   const intervals = [];
   let previous = null;
-  // A playback rate at which the pose model keeps up with ANALYSIS_FPS frames
-  // a second of video. Frames come late or are dropped when the page is busy,
-  // so the rate is lowered by 15% whenever a wanted frame was skipped and
-  // raised a little after each one that was not.
+  // A playback rate at which the pose model keeps up with the frames wanted
+  // in a second of video (ANALYSIS_FPS, or fewer in a video with fewer).
+  // Frames come late or are dropped when the page is busy, so the rate is
+  // lowered by 15% whenever a wanted frame was skipped and raised a little
+  // after each one that was not.
   const step = 1 / ANALYSIS_FPS;
   let share = 0.5;
-  const rate = () => Math.max(0.1, Math.min(1, share / (ANALYSIS_FPS * cost)));
-  let lastT = -Infinity;
+  const wanted = () => {
+    if (intervals.length < 5) return ANALYSIS_FPS;
+    const recent = intervals.slice(-15).sort((a, b) => a - b);
+    return Math.min(ANALYSIS_FPS, 1 / recent[Math.floor(recent.length / 2)]);
+  };
+  const rate = () => Math.max(0.1, Math.min(1, share / (wanted() * cost)));
+  let lastT = 0;
   if (player.requestVideoFrameCallback) {
     player.playbackRate = rate();
     let playing = true; // a callback still pending at the end would also fire on every later seek
@@ -632,8 +767,8 @@ async function decodePoses(player, engine, balls = null) {
         // (a 60 fps video is analysed at 30).
         if (meta.mediaTime - lastT >= 0.9 * step) {
           const frameStep = Math.max(step, intervals.length ? intervals[intervals.length - 1] : step);
-          const skipped = lastT > -Infinity && meta.mediaTime - lastT > 1.6 * frameStep;
-          share = skipped ? Math.max(0.1, 0.85 * share) : Math.min(1, share + 0.002);
+          const skipped = meta.mediaTime - lastT > 1.6 * frameStep;
+          share = skipped ? Math.max(0.1, 0.85 * share) : Math.min(1, share + 0.005);
           lastT = meta.mediaTime;
           frames.push(detectAt(meta.mediaTime));
           player.playbackRate = rate();
@@ -650,10 +785,13 @@ async function decodePoses(player, engine, balls = null) {
     player.playbackRate = 1;
   }
 
+  const playedAt = performance.now();
   // Frames skipped while playing (or all of them without
   // requestVideoFrameCallback): seek to each one. A single frame missing
-  // between two analysed ones is left to interpolation.
-  const times = frames.map((f) => f.t);
+  // between two analysed ones is left to interpolation. In each gap the
+  // people found just before it are followed.
+  const played = frames.slice();
+  const times = played.map((f) => f.t);
   const median = (xs) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)];
   const diffs = times.slice(1).map((t, i) => t - times[i]).filter((d) => d > 1e-4);
   let dt = intervals.length ? median(intervals) : diffs.length ? Math.min(...diffs) : step;
@@ -664,60 +802,112 @@ async function decodePoses(player, engine, balls = null) {
     if (edges[i] - edges[i - 1] < 2.5 * dt) continue;
     for (let t = edges[i - 1] + dt; t < edges[i] - 0.5 * dt; t += dt) missing.push(t);
   }
+  // (Without requestVideoFrameCallback the whole video is one gap: people
+  // are searched for as they would be while playing.)
+  const search = !player.requestVideoFrameCallback;
   let last = -Infinity;
+  let k0 = 0;
   for (const [k, t] of missing.entries()) {
-    if (t - last > 1.5 * dt) engine.reset(); // a new gap: find the player afresh
+    if (t - last > 1.5 * dt) { // a new gap
+      while (k0 + 1 < played.length && played[k0 + 1].t < t) k0++;
+      engine.seed(played[k0].people, t);
+    }
     last = t;
     await seekTo(player, Math.min(duration, t + 0.1 * dt));
-    frames.push(detectAt(t));
+    frames.push(detectAt(t, { withBall: false, search }));
     progress((k + 1) / missing.length, '補分析漏掉的畫面…');
   }
   frames.sort((a, b) => a.t - b.t);
-  return { frames, frameInterval: dt };
+  Object.assign(engine.stats, { warmMs: warmed - clock, scanMs: scanned - warmed, playMs: playedAt - scanned,
+    gapMs: performance.now() - playedAt, missing: missing.length });
+  return { frames, frameInterval: dt, balls };
 }
 
-// What the soundtrack did (pipeline.by_sound).
-function soundNote(check) {
-  if (!check) return settings.impactSound ? '讀不到影片的聲音，只用動作判斷' : '';
-  if (!check.used) return '影片裡聽不到擊球聲，只用動作判斷';
-  return `用擊球聲確認了 ${check.confirmed} 次揮拍，略過 ${check.dropped} 次沒有擊球聲的動作`;
+// What the soundtrack did (pipeline.by_sound), over everyone.
+function soundNote(checks) {
+  if (!checks.length || checks.every((c) => !c)) return settings.impactSound ? '讀不到影片的聲音，只用動作判斷' : '';
+  const used = checks.filter((c) => c && c.used);
+  if (!used.length) return '影片裡聽不到擊球聲，只用動作判斷';
+  const sum = (key) => used.reduce((a, c) => a + c[key], 0);
+  return `用擊球聲確認了 ${sum('confirmed')} 次揮拍，略過 ${sum('dropped')} 次沒有擊球聲的動作`;
 }
 
-// What the ball did (pipeline.by_ball).
-function ballNote(check) {
-  if (!check) return '';
-  if (!check.used) {
-    const n = check.confirmed + check.dropped;
-    return `影片裡看不清楚球被打出去（${n} 次揮拍只看到 ${check.confirmed} 次），只用動作判斷`;
+// What the ball did (pipeline.by_ball), over everyone.
+function ballNote(checks) {
+  const all = checks.filter(Boolean);
+  if (!all.length) return '';
+  const sum = (cs, key) => cs.reduce((a, c) => a + c[key], 0);
+  const used = all.filter((c) => c.used);
+  if (!used.length) {
+    return `影片裡看不清楚球被打出去（${sum(all, 'confirmed') + sum(all, 'dropped')} 次揮拍只看到 ${sum(all, 'confirmed')} 次），只用動作判斷`;
   }
-  return `看到 ${check.confirmed} 次揮拍把球打出去，略過 ${check.dropped} 次沒打到球的動作`;
+  return `看到 ${sum(used, 'confirmed')} 次揮拍把球打出去，略過 ${sum(used, 'dropped')} 次沒打到球的動作`;
 }
 
-const notesOf = (s) => [s.view, s.ball, s.sound].filter(Boolean).join('；');
+const notesOf = (s) => [s.people, s.view, s.ball, s.sound].filter(Boolean).join('；');
 
-function showVideoResult(name, result, frames) {
-  vid.result = result;
-  vid.shots = result.shots.map((s) => ({ ...sessionShot(s), shot: s }));
+function showVideoResult(name, players, frames) {
+  vid.players = players;
+  vid.filter = 0;
+  vid.shots = players.flatMap((pl) => pl.result.shots.map((s) => ({ ...sessionShot(s, pl.p), shot: s })))
+    .sort((a, b) => a.t - b.t || a.p - b.p);
+  const main = players[0] ? players[0].result : null;
   vid.session = {
-    id: `video-${Date.now()}`, kind: 'video', name, date: new Date().toISOString(),
-    view: describeView(result.view, result.view_corrected), sound: soundNote(result.sound),
-    ball: ballNote(result.ball),
+    id: `video-${Date.now()}`, kind: 'video', name, date: new Date().toISOString(), players: players.length,
+    view: main ? describeView(main.view, main.view_corrected) : '',
+    sound: soundNote(players.map((pl) => pl.result.sound)),
+    ball: ballNote(players.map((pl) => pl.result.ball)),
     shots: vid.shots.map(({ shot, ...rest }) => rest),
   };
-  const detected = frames.length ? frames.filter((f) => f.pts).length / frames.length : 0;
+  const detected = frames.length ? frames.filter((f) => f.people.length).length / frames.length : 0;
   vid.session.detected = detected;
+  vid.session.people = !players.length ? '影片裡找不到人'
+    : players.length === 1 ? `找到球員的畫面 ${Math.round(100 * players[0].found)}%`
+      : `場上 ${players.length} 人（${players.map((pl) => `${playerName(pl.p)} ${Math.round(100 * pl.found)}% 的畫面`).join('、')}）`;
   saveSession(vid.session);
   $('video-results').hidden = false;
   const player = $('player');
   player.currentTime = 0;
   player.playbackRate = Number($('video-rate').value);
+  renderPlayerChips();
   renderVideoShots();
-  const notes = [vid.session.view, `找到球員的畫面 ${Math.round(100 * detected)}%`, vid.session.ball, vid.session.sound];
-  if (detected < 0.5) notes.push('球員在畫面中太小或被擋住時會漏抓：可以拍近一點，或讓球員占畫面高度 1/4 以上');
-  renderSummary($('video-summary'), vid.session.shots, notes.filter(Boolean).join('；'));
-  reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.pts).length,
-    view: vid.session.view, sound: result.sound, ball: result.ball, shots: vid.session.shots,
-    poses: params.has('dump') ? frames.map((f) => [f.t, f.pts && Array.from(f.pts), f.world && Array.from(f.world)]) : undefined });
+  if (players.length && Math.max(...players.map((pl) => pl.found)) < 0.5) {
+    vid.session.tip = '球員在畫面中太小或被擋住時會漏抓：可以拍近一點，或讓球員占畫面高度 1/4 以上';
+  }
+  renderVideoSummary();
+  reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.people.length).length,
+    players: players.map((pl) => ({ p: pl.p, found: pl.found, shots: pl.result.shots.length })), timing: vid.timing,
+    view: vid.session.view, sound: main && main.sound, ball: main && main.ball, shots: vid.session.shots,
+    poses: params.has('dump') ? frames.map((f) => [f.t, f.people.map((q) => [q.number, Array.from(q.pts), q.world && Array.from(q.world)])]) : undefined });
+}
+
+const shownShot = (s) => !vid.filter || s.p === vid.filter;
+
+function renderVideoSummary() {
+  const s = vid.session;
+  const shots = s.shots.filter(shownShot);
+  const extra = vid.filter ? [s.view, s.ball, s.sound] : [s.people, s.players > 1 ? playerCounts(s.shots, s.players) : '', s.view, s.ball, s.sound, s.tip];
+  renderSummary($('video-summary'), shots, extra.filter(Boolean).join('；'));
+}
+
+// 全部 / 球員1 / 球員2 …: whose shots are listed (when there are several).
+function renderPlayerChips() {
+  const el = $('video-players');
+  el.hidden = vid.players.length < 2;
+  el.replaceChildren(...[0, ...vid.players.map((pl) => pl.p)].map((p) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = p ? playerName(p) : '全部';
+    if (p) b.style.borderColor = playerColor(p);
+    b.setAttribute('aria-pressed', String(vid.filter === p));
+    b.addEventListener('click', () => {
+      vid.filter = p;
+      renderPlayerChips();
+      renderVideoShots();
+      renderVideoSummary();
+    });
+    return b;
+  }));
 }
 
 function jumpToShot(s) {
@@ -732,9 +922,10 @@ function renderVideoMarks() {
     const b = document.createElement('button');
     b.type = 'button';
     b.style.left = `${(100 * s.t) / duration}%`;
-    b.title = `${s.t.toFixed(1)} s ${labelOf(s.fixed || s.key)}`;
+    b.title = `${s.t.toFixed(1)} s ${vid.players.length > 1 ? `${playerName(s.p)} ` : ''}${labelOf(s.fixed || s.key)}`;
     b.setAttribute('aria-label', b.title);
-    b.hidden = s.fixed === NOT_A_SHOT;
+    b.hidden = s.fixed === NOT_A_SHOT || !shownShot(s);
+    if (vid.players.length > 1) b.style.background = playerColor(s.p);
     b.dataset.index = String(i);
     b.addEventListener('click', () => jumpToShot(s));
     return b;
@@ -746,24 +937,26 @@ function renderVideoShots() {
   const list = $('video-shots');
   list.replaceChildren(...vid.shots.map((s, i) => {
     const li = shotRow(s, {
+      players: vid.players.length,
       onFix: () => {
         vid.session.shots[i].fixed = s.fixed;
         saveSession(vid.session);
-        renderSummary($('video-summary'), vid.session.shots, notesOf(vid.session));
+        renderVideoSummary();
         renderVideoMarks();
       },
       onClick: () => jumpToShot(s),
     });
     li.dataset.index = String(i);
+    li.hidden = !shownShot(s);
     return li;
   }));
 }
 
 // The ball candidates (ball.js) in the analysed frame nearest t that move
 // (none at the same spot a frame or two before or after, as ball.hit counts
-// them): hollow circles. pose: the analysed pose, for the torso length.
-function drawBalls(view, t, pose) {
-  const balls = vid.analysed && vid.analysed.balls;
+// them): hollow circles. pose: the player's analysed pose, for the torso
+// length; balls: what their ball finder saw.
+function drawBalls(view, t, pose, balls) {
   if (!balls || !balls.length) return;
   let k = 0; let hi = balls.length - 1;
   while (k < hi) { const mid = (k + hi) >> 1; if (balls[mid].t < t) k = mid + 1; else hi = mid; }
@@ -788,33 +981,42 @@ function drawBalls(view, t, pose) {
 
 function drawVideo() {
   const player = $('player');
-  const r = vid.result;
-  if (r && !$('video-results').hidden) {
+  if (vid.analysed && !$('video-results').hidden) {
     const view = fitCanvas($('video-overlay'), player.videoWidth, player.videoHeight);
-    const pose = r.pose;
-    const i = Math.max(0, Math.min(pose.n - 1, Math.round(player.currentTime * pose.fps)));
-    drawSkeleton(view, (k) => {
-      const p = pose.joints[JOINT_NAMES[k]];
-      return Number.isFinite(p.x[i]) ? [p.x[i], p.y[i]] : null;
-    });
+    const several = vid.players.length > 1;
+    let i = 0;
+    for (const pl of vid.players) {
+      const pose = pl.result.pose;
+      i = Math.max(0, Math.min(pose.n - 1, Math.round(player.currentTime * pose.fps)));
+      const color = !vid.filter || vid.filter === pl.p ? playerColor(pl.p) : 'rgba(255, 255, 255, 0.35)';
+      drawSkeleton(view, (k) => {
+        const q = pose.joints[JOINT_NAMES[k]];
+        return Number.isFinite(q.x[i]) ? [q.x[i], q.y[i]] : null;
+      }, color, several ? String(pl.p) : '');
+      if ($('video-ball-marks').checked && shownShot({ p: pl.p })) drawBalls(view, player.currentTime, pose, pl.balls);
+    }
     // The shot being played: wrist path and label.
     let active = -1;
-    r.shots.forEach((s, k) => {
-      if (i >= s.features.start_frame && i <= s.features.end_frame + Math.round(1.2 * pose.fps)) active = k;
+    vid.shots.forEach((row, k) => {
+      const f = row.shot.features;
+      const fps = vid.analysed.fps;
+      if (shownShot(row) && i >= f.start_frame && i <= f.end_frame + Math.round(1.2 * fps)) active = k;
     });
-    if ($('video-ball-marks').checked) drawBalls(view, player.currentTime, pose);
     if (active >= 0) {
-      const s = r.shots[active];
+      const row = vid.shots[active];
+      const s = row.shot;
+      const pl = vid.players.find((x) => x.p === row.p);
+      const { pose, orientation } = pl.result;
       const arm = s.features.hitting_wrist === 'other'
-        ? (r.orientation.racket_arm === 'right' ? 'left' : 'right') : r.orientation.racket_arm;
-      const p = pose.joints[`${arm}_wrist`];
+        ? (orientation.racket_arm === 'right' ? 'left' : 'right') : orientation.racket_arm;
+      const q = pose.joints[`${arm}_wrist`];
       const path = [];
       for (let k = s.features.start_frame; k <= Math.min(i, s.features.end_frame); k++) {
-        if (Number.isFinite(p.x[k])) path.push([p.x[k], p.y[k]]);
+        if (Number.isFinite(q.x[k])) path.push([q.x[k], q.y[k]]);
       }
       const c = s.features.contact_frame;
-      drawPath(view, path, i >= c && Number.isFinite(p.x[c]) ? [p.x[c], p.y[c]] : null);
-      showBanner($('video-banner'), i >= c ? s : null);
+      drawPath(view, path, i >= c && Number.isFinite(q.x[c]) ? [q.x[c], q.y[c]] : null);
+      showBanner($('video-banner'), i >= c ? s : null, several ? row.p : null);
     } else {
       showBanner($('video-banner'), null);
     }
@@ -853,7 +1055,7 @@ $('video-seek').addEventListener('change', () => {
 });
 $('player').addEventListener('click', () => {
   const player = $('player');
-  if (!vid.result) return;
+  if (!vid.analysed) return;
   if (player.paused) player.play(); else player.pause();
 });
 
@@ -867,8 +1069,8 @@ function download(filename, text, type) {
 }
 
 function sessionCsv(session) {
-  const rows = [['#', 'time_s', 'label', 'corrected', 'ball_speed_kmh_estimate', 'score']];
-  session.shots.forEach((s, i) => rows.push([i + 1, s.t, labelOf(s.key), s.fixed ? labelOf(s.fixed) : '', s.speed ?? '', s.score ?? '']));
+  const rows = [['#', 'time_s', 'player', 'label', 'corrected', 'ball_speed_kmh_estimate', 'score']];
+  session.shots.forEach((s, i) => rows.push([i + 1, s.t, s.p || 1, labelOf(s.key), s.fixed ? labelOf(s.fixed) : '', s.speed ?? '', s.score ?? '']));
   return `﻿${rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n')}\n`;
 }
 
@@ -876,22 +1078,29 @@ const stem = (name) => name.replace(/\.[^.]+$/, '');
 $('video-csv').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.csv`, sessionCsv(vid.session), 'text/csv'));
 $('video-json').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.json`, JSON.stringify(vid.session, null, 2), 'application/json'));
 
-// What the analysis saw, without any picture: the player's joints in each
-// analysed frame, the yellow spots that might be the ball, the shots (with the
-// user's corrections) and the settings. For finding out why a video goes wrong.
+// What the analysis saw, without any picture: each player's joints in each
+// analysed frame, the yellow spots near them that might be the ball, the
+// shots (with the user's corrections) and the settings. For finding out why
+// a video goes wrong (scripts/phone_data.py).
 function analysisData() {
   const a = vid.analysed;
   const round = (v, k) => (Number.isFinite(v) ? Math.round(v * k) / k : null);
   return {
-    kind: 'tennis-phone-analysis', version: 1, app: APP_VERSION, name: vid.session.name, date: vid.session.date,
+    kind: 'tennis-phone-analysis', version: 2, app: APP_VERSION, name: vid.session.name, date: vid.session.date,
     width: a.w, height: a.h, fps: a.fps, duration: a.duration, joints: JOINT_NAMES,
     settings: { ...settings }, config: analysisConfig(),
-    frames: a.frames.map((f) => [round(f.t, 1e4), f.pts && Array.from(f.pts, (v) => round(v, 10)),
-      f.world && Array.from(f.world, (v) => round(v, 1e4))]),
-    balls: a.balls && a.balls.map((f) => [round(f.t, 1e4),
-      f.blobs.map((b) => [round(b.x, 10), round(b.y, 10), round(b.size, 1e3), round(b.aspect, 100)])]),
-    ball: vid.result.ball, sound: vid.result.sound, view: vid.session.view,
-    shots: vid.session.shots,
+    players: vid.players.map((pl) => ({
+      p: pl.p,
+      frames: a.frames.map((f) => {
+        const q = f.people.find((x) => x.number === pl.number);
+        return [round(f.t, 1e4), q ? Array.from(q.pts, (v) => round(v, 10)) : null,
+          q && q.world ? Array.from(q.world, (v) => round(v, 1e4)) : null];
+      }),
+      balls: pl.balls && pl.balls.map((f) => [round(f.t, 1e4),
+        f.blobs.map((b) => [round(b.x, 10), round(b.y, 10), round(b.size, 1e3), round(b.aspect, 100)])]),
+      ball: pl.result.ball, sound: pl.result.sound,
+    })),
+    view: vid.session.view, shots: vid.session.shots,
   };
 }
 $('video-data').addEventListener('click', () => vid.session && vid.analysed && download(
@@ -1039,10 +1248,11 @@ function showSessionDetail(s) {
   const h = document.createElement('h2');
   h.textContent = `${s.name}（${new Date(s.date).toLocaleString('zh-TW')}）`;
   const summary = document.createElement('div');
-  renderSummary(summary, s.shots, notesOf(s));
+  const people = s.players > 1 && !s.people ? `共 ${s.players} 人：${playerCounts(s.shots, s.players)}` : '';
+  renderSummary(summary, s.shots, [people, notesOf(s)].filter(Boolean).join('；'));
   const list = document.createElement('ol');
   list.className = 'shot-list';
-  list.append(...s.shots.map((shot) => shotRow(shot)));
+  list.append(...s.shots.map((shot) => shotRow(shot, { players: s.players || 1 })));
   const row = document.createElement('div');
   row.className = 'row';
   const csv = document.createElement('button');
@@ -1154,15 +1364,17 @@ if (params.has('test')) {
       const blob = await (await fetch(url)).blob();
       const out = await analyzeVideoFile(new File([blob], url.split('/').pop(), { type: blob.type }));
       if (out.error) return out;
+      const main = out.players[0] ? out.players[0].result : {};
       return {
         frames: out.frames.length,
-        found: out.frames.filter((f) => f.pts).length,
-        corrected: out.result.view_corrected,
-        ball: out.result.ball,
-        sound: out.result.sound,
-        shots: out.result.shots.map((x) => ({
-          t: x.time_s, stroke: x.stroke, side: x.side, spin: x.spin, peak: x.features.peak_speed,
-        })),
+        found: out.frames.filter((f) => f.people.length).length,
+        players: out.players.length,
+        corrected: main.view_corrected,
+        ball: main.ball,
+        sound: main.sound,
+        shots: out.players.flatMap((pl) => pl.result.shots.map((x) => ({
+          p: pl.p, t: x.time_s, stroke: x.stroke, side: x.side, spin: x.spin, peak: x.features.peak_speed,
+        }))).sort((a, b) => a.t - b.t),
       };
     },
   };

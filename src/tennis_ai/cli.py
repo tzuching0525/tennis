@@ -61,10 +61,14 @@ def _print_orientation(seq, cfg: AnalysisConfig) -> None:
     )
 
 
-def _write_json(path: str | None, shots: list[Shot], meta: dict) -> None:
+def _write_json(path: str | None, shots: list[Shot] | list[tuple[int, Shot]], meta: dict) -> None:
+    """shots: one player's, or (player number, shot) of several."""
     if not path:
         return
-    data = {**meta, "shots": [s.to_dict() for s in shots]}
+    rows = [
+        s.to_dict() if isinstance(s, Shot) else {**s[1].to_dict(), "player": s[0]} for s in shots
+    ]
+    data = {**meta, "shots": rows}
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"結果已存到 {path}")
 
@@ -108,38 +112,57 @@ def cmd_demo(args: argparse.Namespace) -> None:
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    from .video import extract_pose, write_annotated_video
+    from .pipeline import one_hit_at_a_time
+    from .video import extract_people, write_annotated_video
 
     cfg = _config_from_args(args)
     print(f"擷取骨架中：{args.video}", file=sys.stderr)
-    seq = extract_pose(args.video, model=args.model, max_frames=args.max_frames)
+    people = extract_people(args.video, model=args.model, max_frames=args.max_frames)
+    if not people:
+        raise SystemExit("影片裡找不到人。")
+    several = len(people) > 1
+    if several:
+        print(f"場上 {len(people)} 人，每個人分開分析（球員1 是最常出現、看起來最大的人）。\n")
     if args.save_pose:
-        seq.save(args.save_pose)
-        print(f"骨架資料已存到 {args.save_pose}（之後可用 analyze-pose 快速重跑）")
-    _print_orientation(seq, cfg)
+        for k, seq in enumerate(people):
+            path = Path(args.save_pose)
+            path = path.with_name(f"{path.stem}-p{k + 1}{path.suffix}") if k else path
+            seq.save(path)
+            print(f"骨架資料已存到 {path}（之後可用 analyze-pose 快速重跑）")
     samples = sound.load_sound(args.video)
-    result = analyze(seq, cfg, sound.impacts(samples) if samples is not None else None)
-    if result.sound is not None:
-        check = result.sound
-        print(
-            f"擊球聲：確認 {check['confirmed']} 次揮拍，略過 {check['dropped']} 次"
-            if check["used"]
-            else "擊球聲：和揮拍對不上，只用動作判斷"
-        )
-    if result.ball is not None:
-        check = result.ball
-        print(
-            f"球：看到 {check['confirmed']} 次揮拍把球打出去，"
-            f"略過 {check['dropped']} 次沒打到球的動作"
-            if check["used"]
-            else "球：影片裡看不清楚球，只用動作判斷"
-        )
-    shots = result.shots
-    print_shots(shots)
-    _maybe_evaluate(args.labels, shots)
-    _write_json(args.json, shots, {"source": str(args.video), "fps": seq.fps})
+    impacts = sound.impacts(samples) if samples is not None else None
+    results = [analyze(seq, cfg, impacts) for seq in people]
+    # Only one person hits the ball at a time.
+    kept = one_hit_at_a_time([r.shots for r in results], cfg)
+    for k, (seq, result, shots) in enumerate(zip(people, results, kept, strict=True)):
+        if several:
+            print(f"=== 球員{k + 1} ===")
+        _print_orientation(seq, cfg)
+        if result.sound is not None:
+            check = result.sound
+            print(
+                f"擊球聲：確認 {check['confirmed']} 次揮拍，略過 {check['dropped']} 次"
+                if check["used"]
+                else "擊球聲：和揮拍對不上，只用動作判斷"
+            )
+        if result.ball is not None:
+            check = result.ball
+            print(
+                f"球：看到 {check['confirmed']} 次揮拍把球打出去，"
+                f"略過 {check['dropped']} 次沒打到球的動作"
+                if check["used"]
+                else "球：影片裡看不清楚球，只用動作判斷"
+            )
+        print_shots(shots)
+        print()
+    _maybe_evaluate(args.labels, kept[0])  # the labels are the main player's
+    _write_json(
+        args.json,
+        [(k + 1, s) for k, shots in enumerate(kept) for s in shots],
+        {"source": str(args.video), "fps": people[0].fps, "players": len(people)},
+    )
     if args.out_video:
-        write_annotated_video(args.video, args.out_video, seq, shots)
+        write_annotated_video(args.video, args.out_video, people, kept)
         print(f"標註影片已存到 {args.out_video}")
 
 

@@ -10,7 +10,8 @@
 <pre id="report">running</pre>
 <script type="module">
 import { JOINT_NAMES, DEFAULT_CONFIG, analyze, resample } from '../core/analysis.js';
-import { cropAround, searchTiles } from '../core/pose-engine.js';
+import { PeopleTracker, cropAround, peopleOnCourt, searchTiles } from '../core/pose-engine.js';
+import { oneHitAtATime } from '../core/analysis.js';
 import { Match } from '../core/scoring.js';
 import { atContact, findImpacts, soundDelay, videoImpacts } from '../core/sound.js';
 import { ballBox, findBlobs } from '../core/ball.js';
@@ -109,6 +110,53 @@ function checkCrops(crops) {
     if (!same(got, c.crop)) failures.push({ i, crop: got, want: c.crop });
     if (!same(gotMoved, c.crop_moved)) failures.push({ i, moved: gotMoved, want: c.crop_moved });
     if (!same(searchTiles(c.width, c.height), c.tiles)) failures.push({ i, tiles: true });
+  });
+  return failures;
+}
+
+// The people tracker replays the frames Python went through: where it looks,
+// and whom it finds there, must agree at every frame.
+function checkTrackers(trackers) {
+  const failures = [];
+  const person = (q) => ({ points: arr(q.points), visibility: arr(q.visibility), world: null });
+  const json = (values) => Array.from(values, (v) => (Number.isFinite(v) ? v : null));
+  trackers.forEach((c, n) => {
+    const tracker = new PeopleTracker(c.width, c.height);
+    for (const [k, f] of c.frames.entries()) {
+      const plan = tracker.plan(f.t, k === 0);
+      if (!same(plan.follow, f.follow) || !same(plan.search, f.search)) {
+        failures.push({ n, k, plan, want: { follow: f.follow, search: f.search } });
+        return;
+      }
+      const followed = new Map(f.followed.map(([slot, people]) => [slot, people.map(person)]));
+      const found = f.found.map(([region, q]) => ({ region, person: person(q) }));
+      const out = tracker.update(f.t, followed, found).map(([number, p]) => [number, json(p.points)]);
+      if (!same(out, f.out)) {
+        failures.push({ n, k, out: out.map((o) => o[0]), want: f.out.map((o) => o[0]) });
+        return;
+      }
+    }
+    if (!same(tracker.confirmed(), c.confirmed)) failures.push({ n, confirmed: tracker.confirmed(), want: c.confirmed });
+  });
+  return failures;
+}
+
+function checkOnCourt(cases) {
+  const failures = [];
+  cases.forEach((c, i) => {
+    const got = peopleOnCourt(c.people.map((q) => ({ number: q.number, frames: q.sizes.length, sizes: q.sizes })), c.dt);
+    if (!same(got, c.expected)) failures.push({ i, got, want: c.expected });
+  });
+  return failures;
+}
+
+function checkOneHit(cases) {
+  const failures = [];
+  cases.forEach((c, i) => {
+    const shots = c.shots.map((mine) => mine.map((s) => ({ ball_seen: s.ball, features: { contact_time_s: s.t } })));
+    const kept = oneHitAtATime(shots, DEFAULT_CONFIG);
+    const got = kept.map((k, j) => k.map((s) => shots[j].indexOf(s)));
+    if (!same(got, c.expected)) failures.push({ i, got, want: c.expected });
   });
   return failures;
 }
@@ -244,6 +292,13 @@ async function main() {
     report.boxFailures = checkBoxes(data.boxes || []).slice(0, 10);
     report.blobs = (data.blobs || []).length;
     report.blobFailures = checkBlobs(data.blobs || []).slice(0, 10);
+    const people = data.people || { trackers: [], on_court: [], one_hit: [] };
+    report.trackers = people.trackers.length;
+    report.trackerFailures = checkTrackers(people.trackers).slice(0, 10);
+    report.onCourt = people.on_court.length;
+    report.onCourtFailures = checkOnCourt(people.on_court).slice(0, 10);
+    report.oneHit = people.one_hit.length;
+    report.oneHitFailures = checkOneHit(people.one_hit).slice(0, 10);
   }
   document.getElementById('report').textContent = JSON.stringify(report);
   document.title = 'done';

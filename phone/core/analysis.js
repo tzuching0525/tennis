@@ -84,6 +84,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   serve_min_gap_s: 4.0,
   serve_after_serve_s: 2.5,
   serve_pause_ratio: 0.7,
+  one_hit_s: 0.3,
 });
 export const ARM_TRAVEL_WINDOW_S = 0.1; // swing.ARM_TRAVEL_WINDOW_S
 
@@ -1125,4 +1126,13 @@ export function resample(frames, fps, width, height, t0 = null, t1 = null, maxGa
     });
   }
   return seq;
+}
+
+// pipeline.one_hit_at_a_time: shots[k] is person k's shots; returns them
+// without the swings someone else's, this close, was seen hitting the ball
+// and they were not.
+export function oneHitAtATime(shots, cfg) {
+  const hits = shots.flatMap((list, k) => list.filter((s) => s.ball_seen === true).map((s) => [k, s.features.contact_time_s]));
+  return shots.map((list, k) => list.filter((s) => s.ball_seen === true
+    || !hits.some(([j, t]) => j !== k && Math.abs(t - s.features.contact_time_s) < cfg.one_hit_s)));
 }

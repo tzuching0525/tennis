@@ -1,10 +1,11 @@
 """Re-run the analysis on a phone app's "下載分析資料" file, to see why a video went wrong.
 
-The file holds what the phone saw, without any picture: the player's 13
+The file holds what the phone saw, without any picture: each player's 13
 joints in each analysed frame (image pixels, and MediaPipe's 3D landmarks), the
-yellow spots that might be the ball, the shots it found and the user's
-corrections. The poses are put on an even time grid as the phone does
-(analysis.js resample), then analysed by the Python pipeline.
+yellow spots near them that might be the ball, the shots it found and the
+user's corrections. The poses are put on an even time grid as the phone does
+(analysis.js resample), then analysed by the Python pipeline. Files of version
+1 have one player; those of version 2 a list of them ("players").
 
 Usage:
   python scripts/phone_data.py FILE [--balls]   # --balls: what was seen near each swing
@@ -27,11 +28,26 @@ from tennis_ai.pose import LANDMARKS, NUM_LANDMARKS, PoseSequence, clean_pose
 MAX_GAP_S = 0.25  # analysis.js resample: interpolate across gaps up to this long
 
 
-def load(path: Path) -> tuple[PoseSequence, list[ball.BallFrame] | None, dict]:
-    """The pose on the phone's time grid, the ball frames, and the file's contents."""
+def players(path: Path) -> int:
+    """How many players the file has."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return len(data["players"]) if "players" in data else 1
+
+
+def load(path: Path, player: int = 1) -> tuple[PoseSequence, list[ball.BallFrame] | None, dict]:
+    """A player's pose on the phone's time grid, their ball frames, and the
+    file's contents (with that player's frames, balls and shots at the top, as
+    in a file of version 1)."""
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("kind") != "tennis-phone-analysis":
         raise ValueError(f"{path} is not a phone analysis file")
+    if "players" in data:
+        mine = data["players"][player - 1]
+        data = {
+            **data,
+            **{k: mine.get(k) for k in ("frames", "balls", "ball", "sound")},
+            "shots": [s for s in data["shots"] if s.get("p", 1) == player],
+        }
     fps, joints = data["fps"], data["joints"]
     index = [LANDMARKS[name] for name in joints]
     frames = [(t, pts, world) for t, pts, world in data["frames"] if pts is not None]
@@ -98,8 +114,15 @@ def main() -> None:
     parser.add_argument("file", type=Path)
     parser.add_argument("--balls", action="store_true", help="what was seen near each swing")
     args = parser.parse_args()
-    seq, balls, data = load(args.file)
+    for player in range(1, players(args.file) + 1):
+        report(args.file, player, args.balls)
+
+
+def report(path: Path, player: int, near_balls: bool) -> None:
+    seq, balls, data = load(path, player)
     cfg = config(data)
+    if "players" in data:
+        print(f"player {player} of {len(data['players'])}:")
     result = analyze(seq, cfg, balls=balls)
     print(
         f"{data['name']}: {data['width']}x{data['height']}, {data['duration']:.1f} s, "
@@ -114,7 +137,7 @@ def main() -> None:
         if mine is None:
             line += "  (not on the phone)"
         print(line)
-        if args.balls and balls is not None:
+        if near_balls and balls is not None:
             print("          " + ball_report(seq, balls, shot.time_s))
     missing = sorted(set(phone) - {round(s.time_s, 2) for s in result.shots})
     if missing:

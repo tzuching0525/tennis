@@ -5,6 +5,7 @@ Needs the optional "vision" dependencies:  pip install -e .[vision]
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import urllib.request
@@ -14,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .ball import BallFinder
-from .pose import LANDMARKS, NUM_LANDMARKS, SKELETON_EDGES, PoseSequence
+from .pose import NUM_LANDMARKS, SKELETON_EDGES, PoseSequence
 
 MODEL_URLS = {
     variant: (
@@ -55,44 +56,63 @@ def load_model(variant: str = "full") -> bytes:
     return path.read_bytes()
 
 
+# Plain float arithmetic in the same order as pose-engine.js, which must
+# give the same answers to the last bit.
 def _torso_size(points: np.ndarray) -> float:
-    shoulders = (points[LANDMARKS["left_shoulder"]] + points[LANDMARKS["right_shoulder"]]) / 2
-    hips = (points[LANDMARKS["left_hip"]] + points[LANDMARKS["right_hip"]]) / 2
-    return float(np.linalg.norm(shoulders - hips))
+    p = points.tolist()
+    dx = (p[11][0] + p[12][0]) / 2 - (p[23][0] + p[24][0]) / 2
+    dy = (p[11][1] + p[12][1]) / 2 - (p[23][1] + p[24][1]) / 2
+    return math.sqrt(dx * dx + dy * dy)
 
 
 _TORSO = [11, 12, 23, 24]
 
 
-def _pick_player(
-    candidates: list[Person], previous: np.ndarray | None
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Choose the tracked player.
-
-    With a recent position: the person nearest to it, or nobody if everyone is
-    far away (the player was missed and only the opponent was found).
-    Without one: the largest person, i.e. the one nearest the camera.
-    """
-    if previous is None:
-        return max(candidates, key=lambda c: _torso_size(c[0]))
-    prev_center = previous[_TORSO].mean(axis=0)
-    best = min(candidates, key=lambda c: np.linalg.norm(c[0][_TORSO].mean(axis=0) - prev_center))
-    jump = np.linalg.norm(best[0][_TORSO].mean(axis=0) - prev_center)
-    return best if jump <= 3.0 * max(_torso_size(previous), 1.0) else None
+def _torso_centre(points: np.ndarray) -> tuple[float, float]:
+    p = points.tolist()
+    return (
+        (p[11][0] + p[12][0] + p[23][0] + p[24][0]) / 4,
+        (p[11][1] + p[12][1] + p[23][1] + p[24][1]) / 4,
+    )
 
 
-# The pose model shrinks the whole frame before looking for people, so a player
-# who fills only a small part of it (a court filmed from behind the baseline)
-# is found badly or not at all. Such a player is analysed on a square crop
-# around their last position instead, and found in the first place by
-# searching overlapping tiles.
+def _near(points: np.ndarray, previous: np.ndarray, elapsed: float = 0.0) -> bool:
+    """Could be the same person elapsed seconds later: of about the same size,
+    and within MAX_JUMP torso lengths (more after a while: RUN_SPEED)."""
+    size, prev_size = max(_torso_size(points), 1.0), max(_torso_size(previous), 1.0)
+    return (
+        _distance(points, previous) <= (MAX_JUMP + RUN_SPEED * elapsed) * prev_size
+        and 1 / MAX_GROWTH <= size / prev_size <= MAX_GROWTH
+    )
+
+
+# Everyone on court (up to MAX_PEOPLE) is followed, each on a square crop
+# around them: the pose model shrinks the whole frame before looking for
+# people, so a player who fills only a small part of it (the far side of the
+# court) is found badly or not at all. People are found in the first place by
+# searching the whole frame and overlapping tiles of two sizes: all of them at
+# the start, then a few each frame.
+MAX_PEOPLE = 4
 CROP_SCALE = 2.2  # crop side / player's size: room for the arms and for moving
 CROP_LIFT = 0.1  # the crop sits this much (of its side) higher: arms go up, not down
 CROP_MARGIN = 0.12  # move the crop once the player comes this close to its edge
-FULL_FRAME_SHARE = 0.75  # no crop when it would cover this much of the frame anyway
-CROP_TRACKING = True  # VIDEO mode on the crop (temporal smoothing); else one image at a time
-TILE_SHARE = 0.6  # search tiles, as a share of the frame's shorter side
-SEARCH_EVERY_S = 0.5  # how often to search the tiles while nobody is found
+FULL_FRAME_SHARE = (
+    0.75  # no crop (the whole frame) when it would cover this much of the frame anyway
+)
+SCAN_SHARES = (0.6, 0.3)  # search tiles, as shares of the frame's shorter side
+SCAN_EVERY = 2  # while someone is followed, one search region every this many frames ...
+SCAN_PER_FRAME_IDLE = 4  # ... and this many each frame while nobody is
+FORGET_AFTER_S = 0.5  # a person not found for this long is no longer followed, but keeps
+# their number when found again of the same size near enough to where they were
+RUN_SPEED = 10.0  # torso lengths a second: how far someone not seen for a while may be
+REFIND_S = 3.0  # someone lost is looked for around where they were for this long
+CONFIRM_FRAMES = 3  # found this many times (not only by the search) to count as a person
+SAME_PERSON = 0.5  # torso lengths: two people this close together are one
+MAX_JUMP = 3.0  # torso lengths a person can be from where they were last found ...
+MAX_GROWTH = 2.0  # ... looking at most this much bigger or smaller
+REFIND_SCALE = 2.0  # ... in a square this much bigger than their crop
+SEARCH_TORSO_MAX = 0.4  # a torso longer than this share of a tile is a piece of someone
+FOLLOW_POSES = 2  # people looked for in a crop: the one followed and someone next to them
 
 Box = tuple[int, int, int]  # x0, y0, side: a square region of the frame
 # (33, 2) pixel coordinates, (33,) visibility, (33, 3) 3D landmarks in metres
@@ -110,7 +130,7 @@ def _extent(points: np.ndarray) -> tuple[float, float, float, float] | None:
 def _crop_around(
     points: np.ndarray, width: int, height: int, current: Box | None = None
 ) -> Box | None:
-    """A square around the player, or None when the full frame does as well.
+    """A square around the player, or None when the whole frame does as well.
 
     The current crop is kept while the player stays well inside it and about
     the same size: a still crop lets the pose model smooth over time.
@@ -133,9 +153,9 @@ def _crop_around(
     return round((x0 + x1 - side) / 2), round(centre_y - side / 2), round(side)
 
 
-def _search_tiles(width: int, height: int) -> list[Box]:
+def _search_tiles(width: int, height: int, share: float = SCAN_SHARES[0]) -> list[Box]:
     """Overlapping squares covering the frame."""
-    side = round(TILE_SHARE * min(width, height))
+    side = round(share * min(width, height))
 
     def starts(length: int) -> list[int]:
         out = list(range(0, max(length - side, 0) + 1, max(side // 2, 1)))
@@ -144,6 +164,181 @@ def _search_tiles(width: int, height: int) -> list[Box]:
         return out
 
     return [(x, y, side) for y in starts(height) for x in starts(width)]
+
+
+def _whole_person(person: Person, region: Box | None) -> bool:
+    """A person standing, not a piece of someone cut by a search tile (the
+    torso inside it, seen, and not too big for it) or a shadow on the ground
+    (shoulders not above the hips)."""
+    points = person[0]
+    if not np.isfinite(points[_TORSO]).all() or _torso_seen(person) < 0.5:
+        return False
+    shoulders_y = (float(points[11, 1]) + float(points[12, 1])) / 2
+    hips_y = (float(points[23, 1]) + float(points[24, 1])) / 2
+    if hips_y - shoulders_y < 0.5 * _torso_size(points):
+        return False
+    if region is None:
+        return True
+    x0, y0, side = region
+    cx, cy = _torso_centre(points)
+    inside = x0 <= cx <= x0 + side and y0 <= cy <= y0 + side
+    return inside and _torso_size(points) <= SEARCH_TORSO_MAX * side
+
+
+class Track:
+    """A person on court: number, last pose, crop, and which follower (a pose
+    model instance kept for them, slot) follows them (None when lost)."""
+
+    def __init__(self, number: int, points: np.ndarray, t: float, slot: int) -> None:
+        self.number, self.points, self.slot = number, points, slot
+        self.box: Box | None = None
+        self.last_found = t
+        self.hits = 1
+
+
+class PeopleTracker:
+    """Who is on court, frame by frame; the pose model is run elsewhere.
+
+    plan() says where to look: a crop for each person followed (slot, box) and
+    the search regions (a box, or None for the whole frame). update() takes
+    what was found there and returns the people in this frame. Everything is
+    done the same way by the phone app (phone/core/pose-engine.js).
+    """
+
+    def __init__(self, width: int, height: int, max_people: int = MAX_PEOPLE) -> None:
+        self.width, self.height, self.max_people = width, height, max_people
+        self.regions: list[Box | None] = [None]
+        for share in SCAN_SHARES:
+            self.regions += _search_tiles(width, height, share)
+        self.next_region = 0
+        self.frames = 0
+        self.tracks: list[Track] = []
+        self.numbers = 0
+
+    def followed(self) -> list[Track]:
+        return [tr for tr in self.tracks if tr.slot is not None]
+
+    def confirmed(self) -> list[int]:
+        """Numbers of the people found often enough to be people."""
+        return [tr.number for tr in self.tracks if tr.hits >= CONFIRM_FRAMES]
+
+    def plan(
+        self, t: float, everywhere: bool = False
+    ) -> tuple[list[tuple[int, Box | None]], list[Box | None]]:
+        """Where to look: (slot, crop or None for the whole frame) for each
+        person followed, and the search regions (None: the whole frame)."""
+        self.frames += 1
+        follow: list[tuple[int, Box | None]] = []
+        for tr in self.followed():
+            tr.box = _crop_around(tr.points, self.width, self.height, tr.box)
+            follow.append((tr.slot, tr.box))
+        if everywhere:
+            return follow, list(self.regions)
+        if len(follow) >= self.max_people:
+            return follow, []
+        # Around those just lost (hidden behind someone, or missed), then the
+        # regions in turn.
+        search: list[Box | None] = []
+        for tr in self.tracks:
+            if tr.slot is None and t - tr.last_found <= REFIND_S:
+                box = _crop_around(tr.points, self.width, self.height)
+                if box is None:
+                    search.append(None)
+                else:
+                    x0, y0, side = box
+                    wide = round(REFIND_SCALE * side)
+                    search.append((x0 + (side - wide) // 2, y0 + (side - wide) // 2, wide))
+        n = SCAN_PER_FRAME_IDLE if not follow else 1 if self.frames % SCAN_EVERY == 0 else 0
+        n = min(n, len(self.regions))
+        search += [self.regions[(self.next_region + k) % len(self.regions)] for k in range(n)]
+        self.next_region = (self.next_region + n) % len(self.regions)
+        return follow, search
+
+    def update(
+        self, t: float, followed: dict[int, list[Person]], found: list[tuple[Box | None, Person]]
+    ) -> list[tuple[int, Person]]:
+        """followed: what each slot's crop gave; found: what the search gave.
+        Returns (number, person) of everyone found in this frame."""
+        out: dict[int, Person] = {}
+        # Each person followed is the one in their crop nearest to where they
+        # were (if near enough and of their size), the nearest pairs first: one
+        # missed in their crop does not take the person next to them, who is
+        # nearer to where someone else was.
+        pairs = [
+            (_distance(person[0], tr.points), tr.number, tr, person)
+            for tr in self.followed()
+            for person in followed.get(tr.slot, [])
+            if _near(person[0], tr.points)
+        ]
+        pairs.sort(key=lambda x: x[:2])
+        taken: list[np.ndarray] = []
+        for _, number, tr, person in pairs:
+            if number in out or any(_same_person(person[0], q, SAME_PERSON) for q in taken):
+                continue
+            taken.append(person[0])
+            tr.points, tr.last_found = person[0], t
+            tr.hits += 1
+            out[number] = person
+        # People found by the search who are not followed yet: those found in
+        # the most regions first (a real person is found in several of the
+        # overlapping tiles, a mistake in one), then the largest.
+        for person in _by_support([p for r, p in found if _whole_person(p, r)]):
+            points = person[0]
+            if any(_same_person(points, tr.points, SAME_PERSON) for tr in self.followed()):
+                continue
+            free = sorted(set(range(self.max_people)) - {tr.slot for tr in self.followed()})
+            if not free:
+                break
+            lost = [
+                tr
+                for tr in self.tracks
+                if tr.slot is None
+                and tr.hits >= CONFIRM_FRAMES
+                and _near(points, tr.points, t - tr.last_found)
+            ]
+            if lost:
+                tr = min(lost, key=lambda tr: _distance(points, tr.points))
+                tr.slot, tr.points, tr.last_found, tr.box = free[0], points, t, None
+            else:
+                self.numbers += 1
+                tr = Track(self.numbers, points, t, free[0])
+                self.tracks.append(tr)
+            out[tr.number] = person
+        for tr in self.followed():
+            if t - tr.last_found > FORGET_AFTER_S:
+                tr.slot = None
+        # Someone never found again after the search found them was not a person.
+        self.tracks = [tr for tr in self.tracks if tr.slot is not None or tr.hits >= CONFIRM_FRAMES]
+        return sorted(out.items())
+
+
+def _by_support(people: list[Person]) -> list[Person]:
+    """One of each person found more than once (the one seen best), those
+    found most often first, then the largest."""
+    groups: list[list[Person]] = []
+    for person in sorted(people, key=lambda p: -_torso_size(p[0])):
+        for group in groups:
+            if _same_person(person[0], group[0][0], SAME_PERSON):
+                group.append(person)
+                break
+        else:
+            groups.append([person])
+    groups.sort(key=lambda g: (-len(g), -_torso_size(g[0][0])))
+    return [max(g, key=_torso_seen) for g in groups]
+
+
+def _torso_seen(person: Person) -> float:
+    v = person[1].tolist()
+    return (v[11] + v[12] + v[23] + v[24]) / 4
+
+
+def _distance(a: np.ndarray, b: np.ndarray) -> float:
+    (ax, ay), (bx, by) = _torso_centre(a), _torso_centre(b)
+    return math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+
+
+def _same_person(a: np.ndarray, b: np.ndarray, torsos: float) -> bool:
+    return _distance(a, b) < torsos * max(_torso_size(a), _torso_size(b), 1.0)
 
 
 def _cut(rgb: np.ndarray, box: Box) -> np.ndarray:
@@ -175,21 +370,23 @@ def _people(result, x0: float, y0: float, sx: float, sy: float) -> list[Person]:
 ProgressCallback = Callable[[int, int | None], None]
 
 
-def extract_pose(
+def extract_people(
     video_path: str | Path,
     model: str = "full",
-    max_people: int = 2,
+    max_people: int = MAX_PEOPLE,
     max_frames: int | None = None,
     progress: bool = True,
     target_fps: float | None = None,
     on_progress: ProgressCallback | None = None,
     find_ball: bool = True,
-) -> PoseSequence:
-    """Run MediaPipe pose on the frames and keep one player (the nearest one).
+) -> list[PoseSequence]:
+    """Run MediaPipe pose on the frames and follow everyone on court (up to
+    max_people), each on a crop around them (see PeopleTracker).
 
-    A player who looks small in the frame is followed on a zoomed-in crop.
-    With find_ball, the ball is looked for around the player as well
-    (PoseSequence.balls, see ball.py).
+    Returns one sequence per person found for at least MIN_PERSON_S, the one
+    who looks largest (nearest the camera) first; frames where they were not
+    found are NaN. With find_ball, the ball is looked for around each of them
+    as well (PoseSequence.balls, see ball.py).
 
     target_fps: process only every n-th frame so that roughly this rate is
     left (a 60 fps phone video at target 30 takes half the time).
@@ -217,134 +414,197 @@ def extract_pose(
 
     model_bytes = load_model(model)
 
-    def options(mode) -> vision.PoseLandmarkerOptions:
+    def options(mode, num_poses: int) -> vision.PoseLandmarkerOptions:
         return vision.PoseLandmarkerOptions(
             base_options=BaseOptions(model_asset_buffer=model_bytes),
             running_mode=mode,
-            num_poses=max_people,
+            num_poses=num_poses,
         )
 
-    frames_kp: list[np.ndarray] = []
-    frames_vis: list[np.ndarray] = []
-    frames_world: list[np.ndarray] = []
-    previous: np.ndarray | None = None
-    missed = 0
-    forget_after = round(fps * 0.5)  # re-acquire the nearest player after this many misses
-    search_every = max(1, round(fps * SEARCH_EVERY_S))
-    crop: Box | None = None
-    balls: BallFinder | None = None
-    crop_mode = vision.RunningMode.VIDEO if CROP_TRACKING else vision.RunningMode.IMAGE
-    with (
-        vision.PoseLandmarker.create_from_options(options(vision.RunningMode.VIDEO)) as tracker,
-        vision.PoseLandmarker.create_from_options(options(crop_mode)) as crop_tracker,
-        vision.PoseLandmarker.create_from_options(options(vision.RunningMode.IMAGE)) as finder,
-    ):
-
-        def in_box(rgb: np.ndarray, box: Box, timestamp_ms: int | None = None) -> list[Person]:
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=_cut(rgb, box))
-            if timestamp_ms is None:
-                result = finder.detect(image)
-            elif CROP_TRACKING:
-                result = crop_tracker.detect_for_video(image, timestamp_ms)
-            else:
-                result = crop_tracker.detect(image)
-            return _people(result, box[0], box[1], box[2], box[2])
-
-        i = 0
-        while max_frames is None or i < max_frames:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if not width:
-                height, width = frame.shape[:2]
-                balls = BallFinder(width, height) if find_ball else None
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            timestamp_ms = int(round(i * 1000.0 / fps))
-            crop = _crop_around(previous, width, height, crop) if previous is not None else None
-            people = in_box(rgb, crop, timestamp_ms) if crop else []
-            if not people:
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                result = tracker.detect_for_video(image, timestamp_ms)
-                people = _people(result, 0, 0, width, height)
-            if not people and previous is None and i % search_every == 0:
-                for tile in _search_tiles(width, height):
-                    people += in_box(rgb, tile)
-            kp = np.full((NUM_LANDMARKS, 2), np.nan)
-            vis = np.zeros(NUM_LANDMARKS)
-            world = np.full((NUM_LANDMARKS, 3), np.nan)
-            picked = _pick_player(people, previous) if people else None
-            if picked is not None:
-                kp, vis, world = picked
-                previous, missed = kp, 0
-            if not np.isfinite(kp).all():
-                missed += 1
-                if missed > forget_after:
-                    previous = None
-            frames_kp.append(kp)
-            frames_vis.append(vis)
-            frames_world.append(world)
-            if balls is not None:
-                balls.add(i / fps, rgb, kp)
-            i += 1
-            for _ in range(stride - 1):
-                cap.grab()
-            if i % 10 == 0 and on_progress is not None:
-                on_progress(i, total)
-            if progress and i % 30 == 0:
-                done = f"{i}/{total}" if total else str(i)
-                print(f"\r  pose: frame {done}", end="", file=sys.stderr, flush=True)
+    # Per person number: frame index -> (points, visibility, world).
+    found: dict[int, dict[int, Person]] = {}
+    balls: dict[int, BallFinder] = {}
+    tracker: PeopleTracker | None = None
+    followers = [
+        vision.PoseLandmarker.create_from_options(options(vision.RunningMode.VIDEO, FOLLOW_POSES))
+        for _ in range(max_people)
+    ]
+    try:
+        with vision.PoseLandmarker.create_from_options(
+            options(vision.RunningMode.IMAGE, max_people)
+        ) as finder:
+            i = 0
+            while max_frames is None or i < max_frames:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if not width:
+                    height, width = frame.shape[:2]
+                    tracker = PeopleTracker(width, height, max_people)
+                assert tracker is not None
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                timestamp_ms = int(round(i * 1000.0 / fps))
+                follow, search = tracker.plan(i / fps, everywhere=i == 0)
+                in_crops: dict[int, list[Person]] = {}
+                for slot, box in follow:
+                    if box is None:
+                        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                        result = followers[slot].detect_for_video(image, timestamp_ms)
+                        in_crops[slot] = _people(result, 0, 0, width, height)
+                    else:
+                        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=_cut(rgb, box))
+                        result = followers[slot].detect_for_video(image, timestamp_ms)
+                        in_crops[slot] = _people(result, box[0], box[1], box[2], box[2])
+                searched: list[tuple[Box | None, Person]] = []
+                for region in search:
+                    if region is None:
+                        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                        people = _people(finder.detect(image), 0, 0, width, height)
+                    else:
+                        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=_cut(rgb, region))
+                        people = _people(finder.detect(image), *region, region[2])
+                    searched += [(region, p) for p in people]
+                here = dict(tracker.update(i / fps, in_crops, searched))
+                for number, person in here.items():
+                    found.setdefault(number, {})[i] = person
+                if find_ball:
+                    for number in set(here) | set(balls):
+                        if number not in balls:
+                            balls[number] = BallFinder(width, height)
+                        kp = np.full((NUM_LANDMARKS, 2), np.nan)
+                        if number in here and _torso_size(here[number][0]) >= MIN_BALL_TORSO_PX:
+                            kp = here[number][0]
+                        balls[number].add(i / fps, rgb, kp)
+                i += 1
+                for _ in range(stride - 1):
+                    cap.grab()
+                if i % 10 == 0 and on_progress is not None:
+                    on_progress(i, total)
+                if progress and i % 30 == 0:
+                    done = f"{i}/{total}" if total else str(i)
+                    print(f"\r  pose: frame {done}", end="", file=sys.stderr, flush=True)
+    finally:
+        for follower in followers:
+            follower.close()
     cap.release()
     if progress:
         print(file=sys.stderr)
-    if not frames_kp:
+    if not i:
         raise ValueError(f"No frames could be read from {video_path}")
-    return PoseSequence(
-        np.stack(frames_kp),
-        fps,
-        width,
-        height,
-        np.stack(frames_vis),
-        np.stack(frames_world),
-        balls.finish() if balls is not None else None,
+    assert tracker is not None
+    counted = [(n, found.get(n, {})) for n in tracker.confirmed()]
+    on_court = _people_on_court(
+        [(n, [_torso_size(p[0]) for p in frames.values()]) for n, frames in counted], 1 / fps
+    )
+    out = []
+    for number in on_court:
+        frames = found[number]
+        kp = np.full((i, NUM_LANDMARKS, 2), np.nan)
+        vis = np.zeros((i, NUM_LANDMARKS))
+        world = np.full((i, NUM_LANDMARKS, 3), np.nan)
+        for f, (points, visibility, w) in frames.items():
+            kp[f], vis[f], world[f] = points, visibility, w
+        out.append(
+            PoseSequence(
+                kp,
+                fps,
+                width,
+                height,
+                vis,
+                world,
+                balls[number].finish() if number in balls else None,
+            )
+        )
+    return out
+
+
+MIN_PERSON_S = 1.0  # people found for less time than this (in all) are left out ...
+MIN_PRESENCE = (
+    0.25  # ... and those found for less than this share of the time the most seen one was
+)
+MIN_BALL_TORSO_PX = (
+    30.0  # the ball is not looked for around someone smaller: it would be a pixel or two
+)
+
+
+def _people_on_court(people: list[tuple[int, list[float]]], dt: float) -> list[int]:
+    """Numbers of the people on court, of (number, torso lengths in the frames
+    they were found in): found for MIN_PERSON_S and MIN_PRESENCE of the time
+    the most seen one was (not someone passing by), the most seen and largest
+    first."""
+    most = max((len(sizes) for _, sizes in people), default=0)
+    kept = [
+        (number, len(sizes) * sorted(sizes)[len(sizes) // 2])
+        for number, sizes in people
+        if len(sizes) * dt >= MIN_PERSON_S and len(sizes) >= MIN_PRESENCE * most
+    ]
+    return [number for number, _ in sorted(kept, key=lambda x: (-x[1], x[0]))]
+
+
+def extract_pose(video_path: str | Path, **kwargs) -> PoseSequence:
+    """The main player: of the people extract_people finds, the one found in
+    the most frames. Raises ValueError when nobody was found."""
+    people = extract_people(video_path, **kwargs)
+    if not people:
+        raise ValueError(f"Nobody was found in {video_path}")
+    return max(
+        people, key=lambda seq: int(np.isfinite(seq.keypoints).all(axis=2).any(axis=1).sum())
     )
 
 
 def write_annotated_video(
     video_path: str | Path,
     out_path: str | Path,
-    pose: PoseSequence,
-    shots: Iterable,
+    pose: PoseSequence | list[PoseSequence],
+    shots: Iterable | list[list],
     label_hold_s: float = 1.2,
 ) -> None:
-    """Copy the video with the skeleton and each shot's label drawn on it."""
+    """Copy the video with the skeleton and each shot's label drawn on it.
+
+    pose and shots: one player's, or lists of several players' (numbered on
+    the picture, each in their own colour).
+    """
     cv2, _ = _require_vision()
+    poses = pose if isinstance(pose, list) else [pose]
+    shot_lists = shots if isinstance(pose, list) else [list(shots)]
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Cannot open video: {video_path}")
+    first = poses[0]
     writer = cv2.VideoWriter(
-        str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), pose.fps, (pose.width, pose.height)
+        str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), first.fps, (first.width, first.height)
     )
-    hold = round(label_hold_s * pose.fps)
-    labels: dict[int, str] = {}
-    for shot in shots:
-        score = shot.rating.score if shot.rating and shot.rating.score is not None else None
-        text = shot.label("en") + (f"  {score:.0f}" if score is not None else "")
-        for f in range(shot.contact_frame, shot.contact_frame + hold):
-            labels[f] = text
+    hold = round(label_hold_s * first.fps)
+    labels: dict[int, list[str]] = {}
+    for k, player_shots in enumerate(shot_lists):
+        for shot in player_shots:
+            score = shot.rating.score if shot.rating and shot.rating.score is not None else None
+            text = shot.label("en") + (f"  {score:.0f}" if score is not None else "")
+            if len(poses) > 1:
+                text = f"P{k + 1} {text}"
+            for f in range(shot.contact_frame, shot.contact_frame + hold):
+                labels.setdefault(f, []).append(text)
+    colours = [(0, 255, 0), (240, 200, 70), (30, 160, 255), (180, 90, 240)]  # BGR
 
     i = 0
     while True:
         ok, frame = cap.read()
-        if not ok or i >= pose.num_frames:
+        if not ok or i >= first.num_frames:
             break
-        pts = pose.keypoints[i]
-        for a, b in SKELETON_EDGES:
-            if np.isfinite(pts[[a, b]]).all():
-                pa, pb = tuple(int(v) for v in pts[a]), tuple(int(v) for v in pts[b])
-                cv2.line(frame, pa, pb, (0, 255, 0), 2)
-        if i in labels:
-            cv2.putText(frame, labels[i], (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 6)
-            cv2.putText(frame, labels[i], (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 255), 2)
+        for k, seq in enumerate(poses):
+            pts = seq.keypoints[i]
+            colour = colours[k % len(colours)]
+            for a, b in SKELETON_EDGES:
+                if np.isfinite(pts[[a, b]]).all():
+                    pa, pb = tuple(int(v) for v in pts[a]), tuple(int(v) for v in pts[b])
+                    cv2.line(frame, pa, pb, colour, 2)
+            if len(poses) > 1 and np.isfinite(pts[0]).all():
+                at = (int(pts[0][0]) - 8, int(pts[0][1]) - 16)
+                cv2.putText(frame, str(k + 1), at, cv2.FONT_HERSHEY_SIMPLEX, 0.9, colour, 2)
+        for row, text in enumerate(labels.get(i, [])):
+            at = (30, 60 + 50 * row)
+            cv2.putText(frame, text, at, cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 6)
+            cv2.putText(frame, text, at, cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 255), 2)
         writer.write(frame)
         i += 1
     cap.release()

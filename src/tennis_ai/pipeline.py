@@ -214,6 +214,24 @@ def is_serve(t: float, wrist_ms: float, shots: list[Shot], cfg: AnalysisConfig) 
     )
 
 
+def one_hit_at_a_time(shots: list[list[Shot]], cfg: AnalysisConfig) -> list[list[Shot]]:
+    """Several people on court: shots[k] is person k's shots. Only one of them
+    can hit the ball at a time, so a swing is not a shot when someone else's,
+    closer than cfg.one_hit_s, was seen sending the ball away and it was not.
+    (Without the ball, which swing hit it is not known: the speeds of people of
+    different sizes do not tell.)"""
+    hits = [(k, s.time_s) for k, mine in enumerate(shots) for s in mine if s.ball_seen is True]
+    return [
+        [
+            s
+            for s in mine
+            if s.ball_seen is True
+            or not any(j != k and abs(t - s.time_s) < cfg.one_hit_s for j, t in hits)
+        ]
+        for k, mine in enumerate(shots)
+    ]
+
+
 def by_sound(
     candidates: list[Candidate], impacts: list[sound.Impact] | None, cfg: AnalysisConfig
 ) -> tuple[list[Candidate], dict | None]:

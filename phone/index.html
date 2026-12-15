@@ -36,7 +36,7 @@
     <div class="error" id="live-error" hidden></div>
     <p class="tip" id="live-tip">
       手機橫放、固定好（三腳架或夾在圍網上），讓你的全身都在畫面裡。後方、前方、斜角或側面都可以，
-      高處往下拍也會自動校正視角。第一次使用要下載約 20 MB 的模型，之後可離線使用。
+      高處往下拍也會自動校正視角。場上最多 4 人會分別分析（雙打也可以）。第一次使用要下載約 20 MB 的模型，之後可離線使用。
     </p>
     <div class="card" id="live-summary" hidden></div>
     <ol class="shot-list" id="live-shots"></ol>
@@ -76,6 +76,7 @@
         <input type="range" id="video-seek" min="0" max="1000" step="1" value="0" aria-label="播放位置">
         <div class="seek-marks" id="video-marks"></div>
       </div>
+      <div class="row player-chips" id="video-players" hidden></div>
       <div class="card" id="video-summary"></div>
       <ol class="shot-list" id="video-shots"></ol>
       <div class="row">

@@ -282,3 +282,21 @@ def test_a_phone_analysis_file_is_read_back(tmp_path):
     want = [s.time_s for s in analyze(seq, cfg, balls=balls).shots]
     assert [s.time_s for s in analyze(back, cfg, balls=back_balls).shots] == want
     assert want == contacts[2:]
+    # Version 2: a list of players, each with their frames and ball spots.
+    nobody = [[t, None, None] for t, _, _ in frames]
+    two = {
+        **{k: v for k, v in data.items() if k not in ("frames", "balls")},
+        "version": 2,
+        "players": [
+            {"p": 1, "frames": nobody, "balls": None},
+            {"p": 2, "frames": frames, "balls": data["balls"]},
+        ],
+        "shots": [{"t": 1.0, "p": 1, "key": "serve||"}, {"t": 2.0, "p": 2, "key": "serve||"}],
+    }
+    (tmp_path / "b.json").write_text(json.dumps(two), encoding="utf-8")
+    assert phone_data.players(tmp_path / "b.json") == 2
+    second, second_balls, mine = phone_data.load(tmp_path / "b.json", 2)
+    assert second_balls == balls and [s["t"] for s in mine["shots"]] == [2.0]
+    assert [s.time_s for s in analyze(second, cfg, balls=second_balls).shots] == want
+    first, first_balls, _ = phone_data.load(tmp_path / "b.json", 1)
+    assert first_balls is None and analyze(first, cfg).shots == []
