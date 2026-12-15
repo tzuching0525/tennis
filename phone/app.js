@@ -466,7 +466,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // -------------------------------------------------------------------- video
-const vid = { result: null, shots: [], session: null, url: null, current: -1 };
+const vid = { result: null, shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false };
 
 function showError(id, err) {
   const el = $(id);
@@ -623,7 +623,29 @@ function showVideoResult(name, result, frames) {
     poses: params.has('dump') ? frames.map((f) => [f.t, f.pts && Array.from(f.pts), f.world && Array.from(f.world)]) : undefined });
 }
 
+function jumpToShot(s) {
+  const player = $('player');
+  player.currentTime = Math.max(0, s.t - 1);
+  player.play();
+}
+
+function renderVideoMarks() {
+  const duration = $('player').duration;
+  $('video-marks').replaceChildren(...vid.shots.map((s, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.style.left = `${(100 * s.t) / duration}%`;
+    b.title = `${s.t.toFixed(1)} s ${labelOf(s.fixed || s.key)}`;
+    b.setAttribute('aria-label', b.title);
+    b.hidden = s.fixed === NOT_A_SHOT;
+    b.dataset.index = String(i);
+    b.addEventListener('click', () => jumpToShot(s));
+    return b;
+  }));
+}
+
 function renderVideoShots() {
+  renderVideoMarks();
   const list = $('video-shots');
   list.replaceChildren(...vid.shots.map((s, i) => {
     const li = shotRow(s, {
@@ -631,12 +653,9 @@ function renderVideoShots() {
         vid.session.shots[i].fixed = s.fixed;
         saveSession(vid.session);
         renderSummary($('video-summary'), vid.session.shots, vid.session.view);
+        renderVideoMarks();
       },
-      onClick: () => {
-        const player = $('player');
-        player.currentTime = Math.max(0, s.t - 1);
-        player.play();
-      },
+      onClick: () => jumpToShot(s),
     });
     li.dataset.index = String(i);
     return li;
@@ -677,7 +696,9 @@ function drawVideo() {
     if (active !== vid.current) {
       vid.current = active;
       for (const li of $('video-shots').children) li.classList.toggle('current', Number(li.dataset.index) === active);
+      for (const b of $('video-marks').children) b.classList.toggle('current', Number(b.dataset.index) === active);
     }
+    if (!vid.seeking && player.duration) $('video-seek').value = String(Math.round((1000 * player.currentTime) / player.duration));
     $('video-play').textContent = player.paused ? '▶ 播放' : '❚❚ 暫停';
     $('video-clock').textContent = `${player.currentTime.toFixed(1)} / ${fmt(player.duration, 1)} s`;
   }
@@ -695,6 +716,16 @@ $('video-play').addEventListener('click', () => {
   if (player.paused) player.play(); else player.pause();
 });
 $('video-rate').addEventListener('change', () => { $('player').playbackRate = Number($('video-rate').value); });
+// Dragging the seek bar: show the frame under the finger; playback resumes as it was.
+$('video-seek').addEventListener('input', () => {
+  const player = $('player');
+  if (!vid.seeking) { vid.seeking = true; vid.wasPlaying = !player.paused; player.pause(); }
+  if (player.duration) player.currentTime = (Number($('video-seek').value) / 1000) * player.duration;
+});
+$('video-seek').addEventListener('change', () => {
+  vid.seeking = false;
+  if (vid.wasPlaying) $('player').play();
+});
 $('player').addEventListener('click', () => {
   const player = $('player');
   if (!vid.result) return;

@@ -72,6 +72,17 @@ button.danger { background: var(--bad); border-color: var(--bad); color: #fff; f
 button.big { font-size: 1.1rem; padding: 14px 22px; flex: 1; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
 
+/* Seek bar with a mark at each shot (tap a mark to jump to that shot). */
+.seek { position: relative; margin: 4px 2px 18px; }
+.seek input[type=range] { width: 100%; height: 32px; margin: 0; accent-color: var(--green-2); }
+.seek-marks { position: absolute; left: 10px; right: 10px; top: 30px; height: 14px; }
+.seek-marks button {
+  position: absolute; transform: translateX(-50%);
+  width: 14px; height: 14px; min-height: 0; padding: 0;
+  border-radius: 50%; border: 2px solid #fff; background: var(--green-2);
+}
+.seek-marks button.current { background: #f59e0b; }
+
 /* Video with the skeleton drawn over it. */
 .stage {
   position: relative;
