@@ -131,7 +131,9 @@ def explain_swing(f: SwingFeatures, cfg: AnalysisConfig) -> list[str]:
     if h >= cfg.overhead_min_height:
         return [
             f"擊球時手腕高度 {h:.2f} ≥ {cfg.overhead_min_height:g} → 過頭揮拍"
-            f"（前面停頓 {cfg.serve_min_gap_s:g} 秒以上算發球，否則算高壓）"
+            f"（前面停頓 {cfg.serve_min_gap_s:g} 秒以上，"
+            f"或接在發球後 {cfg.serve_after_serve_s:g} 秒以上，"
+            "算發球；否則算高壓）"
         ]
     steps = [f"擊球時手腕高度 {h:.2f} < {cfg.overhead_min_height:g} → 不是過頭揮拍"]
     s = side_score(f)

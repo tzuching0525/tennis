@@ -7,6 +7,7 @@ import {
 } from './core/analysis.js';
 import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
 import { PoseEngine } from './core/pose-engine.js';
+import { videoImpacts } from './core/sound.js';
 import { Match } from './core/scoring.js';
 
 export const APP_VERSION = '0.1.0';
@@ -30,13 +31,13 @@ const SETTINGS_KEY = 'tennis-phone-settings';
 const SESSIONS_KEY = 'tennis-phone-sessions';
 const MATCH_KEY = 'tennis-phone-match';
 const settings = {
-  hand: 'auto', model: 'full', view: 'auto', voice: true, saySpeed: true, sayScore: true, speedScale: 1,
+  hand: 'auto', model: 'full', view: 'auto', sound: true, voice: true, saySpeed: true, sayScore: true, speedScale: 1,
   ...store.get(SETTINGS_KEY, {}),
 };
 const saveSettings = () => store.set(SETTINGS_KEY, settings);
 
 function analysisConfig() {
-  return { ...DEFAULT_CONFIG, handedness: settings.hand, view_correction: settings.view };
+  return { ...DEFAULT_CONFIG, handedness: settings.hand, view_correction: settings.view, use_sound: settings.sound };
 }
 
 const NOT_A_SHOT = 'none';
@@ -498,12 +499,16 @@ async function analyzeVideoFile(file) {
       player.onerror = () => reject(new Error('無法讀取這個影片'));
     });
     $('video-stage').hidden = false;
+    // The soundtrack is read alongside (it takes a second or two).
+    const heard = settings.sound ? videoImpacts(file).catch((err) => { console.warn(err); return null; })
+      : Promise.resolve(null);
     const { frames, frameInterval } = await decodePoses(player, engine);
     const w = player.videoWidth; const h = player.videoHeight;
-    // At the video's own frame rate, as the Python version does (at most 60).
-    const fps = Math.min(60, Math.max(10, Math.round(100 / frameInterval) / 100));
+    // At most ANALYSIS_FPS, as the Python web page does (and as the learned
+    // models were trained).
+    const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const seq = resample(frames, fps, w, h, 0, player.duration);
-    const result = analyze(seq, analysisConfig());
+    const result = analyze(seq, analysisConfig(), { impacts: await heard });
     showVideoResult(file.name, result, frames);
     return { result, frames };
   } catch (err) {
@@ -523,7 +528,9 @@ function seekTo(player, t) {
 }
 
 // Plays the video (slowly enough for the pose model) and finds the player in
-// every frame it gets, then goes back for the frames it missed.
+// the frames it gets, at most ANALYSIS_FPS a second of video, then goes back
+// for those it missed. Seeking is slow on a phone, so the playback rate is set
+// for the pose model to keep up and few frames need it.
 // Returns { frames: [{ t, pts, world }] in time order, frameInterval: s }.
 async function decodePoses(player, engine) {
   const frames = [];
@@ -551,8 +558,16 @@ async function decodePoses(player, engine) {
   // frames shown in between (callbacks skip frames when detection is slow).
   const intervals = [];
   let previous = null;
+  // A playback rate at which the pose model keeps up with ANALYSIS_FPS frames
+  // a second of video. Frames come late or are dropped when the page is busy,
+  // so the rate is lowered by 15% whenever a wanted frame was skipped and
+  // raised a little after each one that was not.
+  const step = 1 / ANALYSIS_FPS;
+  let share = 0.5;
+  const rate = () => Math.max(0.1, Math.min(1, share / (ANALYSIS_FPS * cost)));
+  let lastT = -Infinity;
   if (player.requestVideoFrameCallback) {
-    player.playbackRate = Math.max(0.1, Math.min(1, 1 / (24 * cost)));
+    player.playbackRate = rate();
     let playing = true; // a callback still pending at the end would also fire on every later seek
     await new Promise((resolve, reject) => {
       const onFrame = (now, meta) => {
@@ -561,9 +576,16 @@ async function decodePoses(player, engine) {
           intervals.push((meta.mediaTime - previous.mediaTime) / (meta.presentedFrames - previous.presentedFrames));
         }
         previous = meta;
-        frames.push(detectAt(meta.mediaTime));
-        // At least ~24 analysed frames per second of video.
-        player.playbackRate = Math.max(0.1, Math.min(1, 1 / (24 * cost)));
+        // Frames closer than the analysis step to the last one are skipped
+        // (a 60 fps video is analysed at 30).
+        if (meta.mediaTime - lastT >= 0.9 * step) {
+          const frameStep = Math.max(step, intervals.length ? intervals[intervals.length - 1] : step);
+          const skipped = lastT > -Infinity && meta.mediaTime - lastT > 1.6 * frameStep;
+          share = skipped ? Math.max(0.1, 0.85 * share) : Math.min(1, share + 0.002);
+          lastT = meta.mediaTime;
+          frames.push(detectAt(meta.mediaTime));
+          player.playbackRate = rate();
+        }
         progress(meta.mediaTime / duration, '分析中…');
         if (!player.ended) player.requestVideoFrameCallback(onFrame);
       };
@@ -577,15 +599,17 @@ async function decodePoses(player, engine) {
   }
 
   // Frames skipped while playing (or all of them without
-  // requestVideoFrameCallback): seek to each one.
+  // requestVideoFrameCallback): seek to each one. A single frame missing
+  // between two analysed ones is left to interpolation.
   const times = frames.map((f) => f.t);
   const median = (xs) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)];
   const diffs = times.slice(1).map((t, i) => t - times[i]).filter((d) => d > 1e-4);
-  let dt = intervals.length ? median(intervals) : diffs.length ? Math.min(...diffs) : 1 / ANALYSIS_FPS;
-  dt = Math.max(1 / 240, Math.min(0.1, dt));
+  let dt = intervals.length ? median(intervals) : diffs.length ? Math.min(...diffs) : step;
+  dt = Math.max(step, Math.min(0.1, dt));
   const missing = [];
   const edges = [-dt, ...times, duration];
   for (let i = 1; i < edges.length; i++) {
+    if (edges[i] - edges[i - 1] < 2.5 * dt) continue;
     for (let t = edges[i - 1] + dt; t < edges[i] - 0.5 * dt; t += dt) missing.push(t);
   }
   let last = -Infinity;
@@ -600,12 +624,20 @@ async function decodePoses(player, engine) {
   return { frames, frameInterval: dt };
 }
 
+// What the soundtrack did (pipeline.by_sound).
+function soundNote(check) {
+  if (!check) return settings.sound ? '讀不到影片的聲音，只用動作判斷' : '';
+  if (!check.used) return '影片裡聽不到擊球聲，只用動作判斷';
+  return `用擊球聲確認了 ${check.confirmed} 次揮拍，略過 ${check.dropped} 次沒有擊球聲的動作`;
+}
+
 function showVideoResult(name, result, frames) {
   vid.result = result;
   vid.shots = result.shots.map((s) => ({ ...sessionShot(s), shot: s }));
   vid.session = {
     id: `video-${Date.now()}`, kind: 'video', name, date: new Date().toISOString(),
-    view: describeView(result.view, result.view_corrected), shots: vid.shots.map(({ shot, ...rest }) => rest),
+    view: describeView(result.view, result.view_corrected), sound: soundNote(result.sound),
+    shots: vid.shots.map(({ shot, ...rest }) => rest),
   };
   const detected = frames.length ? frames.filter((f) => f.pts).length / frames.length : 0;
   vid.session.detected = detected;
@@ -615,11 +647,11 @@ function showVideoResult(name, result, frames) {
   player.currentTime = 0;
   player.playbackRate = Number($('video-rate').value);
   renderVideoShots();
-  const notes = [vid.session.view, `找到球員的畫面 ${Math.round(100 * detected)}%`];
+  const notes = [vid.session.view, `找到球員的畫面 ${Math.round(100 * detected)}%`, vid.session.sound];
   if (detected < 0.5) notes.push('球員在畫面中太小或被擋住時會漏抓：可以拍近一點，或讓球員占畫面高度 1/4 以上');
   renderSummary($('video-summary'), vid.session.shots, notes.filter(Boolean).join('；'));
   reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.pts).length,
-    view: vid.session.view, shots: vid.session.shots,
+    view: vid.session.view, sound: result.sound, shots: vid.session.shots,
     poses: params.has('dump') ? frames.map((f) => [f.t, f.pts && Array.from(f.pts), f.world && Array.from(f.world)]) : undefined });
 }
 
@@ -652,7 +684,7 @@ function renderVideoShots() {
       onFix: () => {
         vid.session.shots[i].fixed = s.fixed;
         saveSession(vid.session);
-        renderSummary($('video-summary'), vid.session.shots, vid.session.view);
+        renderSummary($('video-summary'), vid.session.shots, [vid.session.view, vid.session.sound].filter(Boolean).join('；'));
         renderVideoMarks();
       },
       onClick: () => jumpToShot(s),
@@ -873,7 +905,7 @@ function showSessionDetail(s) {
   const h = document.createElement('h2');
   h.textContent = `${s.name}（${new Date(s.date).toLocaleString('zh-TW')}）`;
   const summary = document.createElement('div');
-  renderSummary(summary, s.shots, s.view || '');
+  renderSummary(summary, s.shots, [s.view, s.sound].filter(Boolean).join('；'));
   const list = document.createElement('ol');
   list.className = 'shot-list';
   list.append(...s.shots.map((shot) => shotRow(shot)));
@@ -917,6 +949,7 @@ function bindSetting(id, key, parse = (v) => v) {
 bindSetting('set-hand', 'hand');
 bindSetting('set-model', 'model');
 bindSetting('set-view', 'view');
+bindSetting('set-sound', 'sound');
 bindSetting('set-voice', 'voice');
 bindSetting('set-say-speed', 'saySpeed');
 bindSetting('set-say-score', 'sayScore');

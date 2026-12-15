@@ -262,3 +262,25 @@ DEMO_RALLY: list[SwingSpec] = [
     SwingSpec("serve"),
     SwingSpec("groundstroke", "backhand", "flat"),
 ]
+
+
+def make_soundtrack(
+    seconds: float,
+    cracks: list[tuple[float, float]] = (),
+    thumps: list[tuple[float, float]] = (),
+    rate: int = 16000,
+    seed: int = 0,
+) -> np.ndarray:
+    """A made-up soundtrack (mono float32): background hiss with racket cracks
+    (short broadband bursts) and ball bounces (low, dull thumps), given as
+    (time s, amplitude) pairs."""
+    rng = np.random.default_rng(seed)
+    x = rng.normal(0, 0.002, int(seconds * rate))
+    for t, amp in cracks:
+        i, n = int(t * rate), int(0.006 * rate)
+        x[i : i + n] += amp * rng.normal(0, 1, n) * np.exp(-np.arange(n) / (0.0015 * rate))
+    for t, amp in thumps:
+        i, n = int(t * rate), int(0.05 * rate)
+        k = np.arange(n)
+        x[i : i + n] += amp * np.sin(2 * np.pi * 120 * k / rate) * np.exp(-k / (0.01 * rate))
+    return x.astype(np.float32)

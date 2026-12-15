@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from . import learned
+from . import learned, sound
 from .classify import StrokeClass, classify_swing, shot_label
 from .config import AnalysisConfig
 from .pose import PoseSequence, clean_pose
@@ -81,6 +81,7 @@ class Candidate:
     wrist_ms: float  # hitting-wrist speed (swing_speed.wrist_speed_ms)
     cls: StrokeClass
     inputs: list[float] | None  # learned.inputs, with the learned classifier
+    impact_db: float | None = None  # loudness of its impact sound, when the sound confirmed it
 
 
 @dataclass
@@ -90,14 +91,26 @@ class Analysis:
     pose: PoseSequence  # as filmed, after gap filling and smoothing: for drawing
     view: View | None = None  # camera angle, when the pose has 3D landmarks
     view_corrected: bool = False  # analysed as seen square to the player's stance
+    # With a soundtrack: how many swings an impact sound confirmed, how many
+    # it ruled out, and how late the sound was (s).
+    sound: dict | None = None
 
 
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
     return analyze(seq, cfg).shots
 
 
-def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
-    """Shots plus what the display needs: the detected orientation and the cleaned pose."""
+def analyze(
+    seq: PoseSequence,
+    cfg: AnalysisConfig | None = None,
+    impacts: list[sound.Impact] | None = None,
+) -> Analysis:
+    """Shots plus what the display needs: the detected orientation and the cleaned pose.
+
+    impacts: the impact sounds in the video's soundtrack (sound.impacts), or None
+    without one. When some swing lines up with one, swings without an impact
+    sound are not strokes.
+    """
     cfg = cfg or AnalysisConfig()
     view = estimate_view(seq.world) if cfg.view_correction != "off" else None
     corrected = view is not None and (
@@ -125,19 +138,18 @@ def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
         else:
             candidates.append(Candidate(feats, wrist, classify_swing(feats, cfg), None))
 
+    candidates, sound_check = by_sound(candidates, impacts, cfg)
+
     # The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
     # estimated from the 2D pose and reads low, so only the comparison applies.
     min_ms = cfg.min_wrist_ms if seq.world is not None else 0.0
 
     shots: list[Shot] = []
-    previous_time: float | None = None
+    previous: Shot | None = None
     for cand in real_strokes(candidates, cfg, min_ms):
         feats, wrist, cls = cand.features, cand.wrist_ms, cand.cls
         stroke = cls.stroke
-        # An overhead swing after a pause (or at the start) is a serve.
-        if stroke == "overhead" and (
-            previous_time is None or feats.contact_time_s - previous_time >= cfg.serve_min_gap_s
-        ):
+        if stroke == "overhead" and is_serve(feats.contact_time_s, previous, cfg):
             stroke = "serve"
         shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
         shot.swing_speed_ms = wrist
@@ -147,10 +159,56 @@ def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
         else:
             shot.ball_speed_kmh = ball_speed_kmh(stroke, wrist)
         shots.append(shot)
-        previous_time = feats.contact_time_s
+        previous = shot
 
     _rate_by_motion(shots)
-    return Analysis(shots, motion.orientation, shown, view, corrected)
+    return Analysis(shots, motion.orientation, shown, view, corrected, sound_check)
+
+
+def is_serve(t: float, previous: Shot | None, cfg: AnalysisConfig) -> bool:
+    """Whether an overhead swing at t is a serve rather than a smash.
+
+    A serve comes at the start, after a pause, or soon after another serve in
+    serve practice; a smash comes in a rally.
+    """
+    if previous is None:
+        return True
+    gap = t - previous.time_s
+    return gap >= cfg.serve_min_gap_s or (
+        previous.stroke == "serve" and gap >= cfg.serve_after_serve_s
+    )
+
+
+def by_sound(
+    candidates: list[Candidate], impacts: list[sound.Impact] | None, cfg: AnalysisConfig
+) -> tuple[list[Candidate], dict | None]:
+    """The candidates an impact sound confirms (with its loudness), and a summary.
+
+    Left as they are without a soundtrack, with sound checking off, or when the
+    sound does not line up with the swings: unless most of the faster half of
+    them come with an impact sound, the ball is not heard (filmed from far
+    away, muted, music over it) and any match is chance.
+    """
+    if impacts is None or not cfg.use_sound:
+        return candidates, None
+    contacts = [c.features.contact_time_s for c in candidates]
+    delay = sound.sound_delay(contacts, [i.t for i in impacts])
+    hits = [sound.at_contact(t, impacts, delay) for t in contacts]
+    kept = [replace(c, impact_db=h.db) for c, h in zip(candidates, hits, strict=True) if h]
+    speed = [c.wrist_ms if math.isfinite(c.wrist_ms) else 0.0 for c in candidates]
+    middle = sorted(speed)[len(speed) // 2] if speed else 0.0
+    fast = [h is not None for h, v in zip(hits, speed, strict=True) if v >= middle]
+    heard = sum(fast) / len(fast) if fast else 0.0
+    used = bool(kept) and heard >= cfg.sound_min_heard
+    check = {
+        "impacts": len(impacts),
+        "confirmed": len(kept),
+        "dropped": len(candidates) - len(kept),
+        "delay_s": round(delay, 2),
+        "heard": round(heard, 2),
+        "used": used,
+    }
+    return (kept, check) if used else (candidates, check)
 
 
 def real_strokes(
@@ -159,8 +217,10 @@ def real_strokes(
     """The candidates that are strokes (in time order).
 
     Dropped: swings slower than min_ms (m/s); those next to a much faster one
-    (its preparation or recovery); and slower ones shortly before an overhead
-    swing (a serve's toss and take-back).
+    (its preparation or recovery); slower ones shortly before an overhead swing
+    (a serve's toss and take-back); and, by their sound, ones a little before
+    an overhead swing that sound much quieter than it (bouncing the ball before
+    a serve).
     """
     speed = [
         min(c.wrist_ms, MAX_WRIST_MS) if math.isfinite(c.wrist_ms) else 0.0 for c in candidates
@@ -175,11 +235,16 @@ def real_strokes(
             and speed[j] >= cfg.wrist_dominance_ratio * speed[i]
         ):
             return True
+        if candidates[j].cls.stroke != "overhead" or candidates[i].cls.stroke == "overhead":
+            return False
+        if 0 < dt <= cfg.serve_preparation_s and speed[j] >= speed[i]:
+            return True
+        db_i, db_j = candidates[i].impact_db, candidates[j].impact_db
         return (
-            candidates[j].cls.stroke == "overhead"
-            and candidates[i].cls.stroke != "overhead"
-            and 0 < dt <= cfg.serve_preparation_s
-            and speed[j] >= speed[i]
+            db_i is not None
+            and db_j is not None
+            and 0 < dt <= cfg.serve_bounce_s
+            and db_i <= db_j - cfg.bounce_quieter_db
         )
 
     return [

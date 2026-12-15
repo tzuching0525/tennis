@@ -8,8 +8,9 @@ import sys
 import unicodedata
 from pathlib import Path
 
+from . import sound
 from .config import AnalysisConfig
-from .pipeline import Shot, analyze_pose
+from .pipeline import Shot, analyze, analyze_pose
 
 
 def _width(text: str) -> int:
@@ -113,7 +114,16 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         seq.save(args.save_pose)
         print(f"骨架資料已存到 {args.save_pose}（之後可用 analyze-pose 快速重跑）")
     _print_orientation(seq, cfg)
-    shots = analyze_pose(seq, cfg)
+    samples = sound.load_sound(args.video)
+    result = analyze(seq, cfg, sound.impacts(samples) if samples is not None else None)
+    if result.sound is not None:
+        check = result.sound
+        print(
+            f"擊球聲：確認 {check['confirmed']} 次揮拍，略過 {check['dropped']} 次"
+            if check["used"]
+            else "擊球聲：和揮拍對不上，只用動作判斷"
+        )
+    shots = result.shots
     print_shots(shots)
     _maybe_evaluate(args.labels, shots)
     _write_json(args.json, shots, {"source": str(args.video), "fps": seq.fps})

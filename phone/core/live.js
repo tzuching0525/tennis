@@ -6,7 +6,7 @@
 // after it (recovery, a stronger swing right after) are in the window.
 
 import {
-  analyze, cleanPose, DEFAULT_CONFIG, detectOrientation, estimateView, labelKey, needsCorrection,
+  analyze, cleanPose, DEFAULT_CONFIG, detectOrientation, estimateView, isServe, labelKey, needsCorrection,
   rateByMotion, resample, shotLabel, standardView,
 } from './analysis.js';
 
@@ -94,8 +94,7 @@ export class LiveAnalyzer {
     const previous = this.shots[this.shots.length - 1];
     if (shot.stroke === 'serve' || shot.stroke === 'overhead') {
       // pipeline.analyze's rule, over the whole session rather than the window.
-      const serve = !previous || t - previous.time_s >= this.cfg.serve_min_gap_s;
-      relabel(shot, serve ? 'serve' : 'overhead');
+      relabel(shot, isServe(t, previous, this.cfg) ? 'serve' : 'overhead');
     }
     shot.index = this.shots.length;
     shot.time_s = t;

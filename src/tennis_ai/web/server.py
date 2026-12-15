@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from .. import learned
+from .. import learned, sound
 from ..classify import SIDES, SPINS, explain_swing, shot_label
 from ..config import AnalysisConfig
 from ..evaluation import TruthShot, evaluate
@@ -104,8 +104,9 @@ def build_result(
     cfg: AnalysisConfig,
     source: str,
     truth: list[TruthShot] | None = None,
+    impacts: list[sound.Impact] | None = None,
 ) -> dict:
-    result = analyze(seq, cfg)
+    result = analyze(seq, cfg, impacts)
     orient = result.orientation
     other_arm = "left" if orient.racket_arm == "right" else "right"
     shots = []
@@ -138,6 +139,7 @@ def build_result(
         "shots": shots,
         "label_options": label_options(),
         "settings": {"hand": cfg.handedness, "view": cfg.camera_view},
+        "sound": result.sound,
     }
     if truth is not None:
         out["truth"] = [
@@ -216,6 +218,7 @@ class Job:
     result: dict | None = None
     pose: PoseSequence | None = None  # kept so the page can re-analyse without re-extracting
     cfg: AnalysisConfig | None = None
+    impacts: list[sound.Impact] | None = None  # from the video's soundtrack
 
     def reanalyze(self, hand: str) -> dict:
         """The result again with another racket arm (e.g. to swap forehand and backhand)."""
@@ -223,7 +226,10 @@ class Job:
             raise ValueError("這個工作還沒分析完")
         self.cfg = self.cfg.with_overrides(handedness=hand)
         saved = self.result.get("saved_to")
-        self.result = {**build_result(self.pose, self.cfg, self.name), "job_id": self.id}
+        self.result = {
+            **build_result(self.pose, self.cfg, self.name, impacts=self.impacts),
+            "job_id": self.id,
+        }
         if saved:
             self.result["saved_to"] = saved
         return self.result
@@ -296,10 +302,12 @@ class App:
 
         try:
             seq = self.extractor(video, model=model, on_progress=progress)
-            result = {**build_result(seq, cfg, job.name), "job_id": job.id}
+            samples = sound.load_sound(video)
+            impacts = sound.impacts(samples) if samples is not None else None
+            result = {**build_result(seq, cfg, job.name, impacts=impacts), "job_id": job.id}
             if self.runs_dir is not None:
                 result["saved_to"] = str(self._save_run(job, seq, result))
-            job.pose, job.cfg = seq, cfg
+            job.pose, job.cfg, job.impacts = seq, cfg, impacts
             job.result, job.status = result, "done"
         except Exception as exc:  # shown on the page
             job.error, job.status = f"{type(exc).__name__}: {exc}", "error"

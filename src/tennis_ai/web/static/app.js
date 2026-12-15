@@ -300,8 +300,16 @@ function renderSummary() {
     chip.textContent = `${label} ×${n}`;
     box.append(chip);
   }
+  const notes = [state.result.view, soundNote(state.result.sound)].filter(Boolean);
   $('count').textContent = `AI 抓到 ${state.result.shots.length} 拍`
-    + (state.result.view ? `（${state.result.view}）` : '');
+    + (notes.length ? `（${notes.join('；')}）` : '');
+}
+
+// What the soundtrack did (pipeline.by_sound).
+function soundNote(check) {
+  if (!check) return '';
+  if (!check.used) return '影片裡聽不到擊球聲，只用動作判斷';
+  return `用擊球聲確認了 ${check.confirmed} 次揮拍，略過 ${check.dropped} 次沒有擊球聲的動作`;
 }
 
 function cell(tr, text, className) {

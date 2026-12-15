@@ -9,11 +9,9 @@ Skipped when no such browser is installed.
 from __future__ import annotations
 
 import functools
-import html
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -23,13 +21,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from browser_page import page_result
 
-from tennis_ai import video
+from tennis_ai import sound, video
 from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import analyze
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.scoring import Match, MatchFormat
-from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally
+from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally, make_soundtrack
 from tennis_ai.view import turn
 
 PHONE_DIR = Path(__file__).resolve().parents[1] / "phone"
@@ -63,9 +62,14 @@ def _clean(value):
     return value
 
 
-def fixture_case(name: str, seq: PoseSequence, cfg: AnalysisConfig) -> dict:
-    """One pose sequence with what the Python pipeline makes of it."""
-    result = analyze(seq, cfg)
+def fixture_case(
+    name: str,
+    seq: PoseSequence,
+    cfg: AnalysisConfig,
+    impacts: list[sound.Impact] | None = None,
+) -> dict:
+    """One pose sequence (and impact sounds) with what the Python pipeline makes of it."""
+    result = analyze(seq, cfg, impacts)
     joints = {
         joint: {"x": seq.keypoints[:, i, 0].tolist(), "y": seq.keypoints[:, i, 1].tolist()}
         for joint, i in LANDMARKS.items()
@@ -101,11 +105,13 @@ def fixture_case(name: str, seq: PoseSequence, cfg: AnalysisConfig) -> dict:
             "n": seq.num_frames,
             "joints": joints,
             "world": world,
+            "impacts": None if impacts is None else [asdict(i) for i in impacts],
             "config": {
                 "handedness": cfg.handedness,
                 "camera_view": cfg.camera_view,
                 "view_correction": cfg.view_correction,
                 "classifier": cfg.classifier,
+                "use_sound": cfg.use_sound,
             },
             "expected": {
                 "orientation": {
@@ -116,6 +122,7 @@ def fixture_case(name: str, seq: PoseSequence, cfg: AnalysisConfig) -> dict:
                 if view is None
                 else {"yaw_deg": view.yaw_deg, "elev_deg": view.elev_deg},
                 "view_corrected": result.view_corrected,
+                "sound": result.sound,
                 "shots": shots,
             },
         }
@@ -128,16 +135,29 @@ def run_parity(
     workdir: Path,
     crops: list[dict] | None = None,
     scoring: list[dict] | None = None,
+    sounds: list[dict] | None = None,
+    files: list[dict] | None = None,
 ) -> dict:
-    """Run phone/tests/parity.html on the cases; returns its report."""
+    """Run phone/tests/parity.html on the cases; returns its report.
+
+    files: {"url": path under workdir, ...}: served as /files/<path>.
+    """
     fixtures = workdir / "fixtures.json"
-    data = {"cases": cases, "crops": crops or [], "scoring": scoring or []}
+    data = {
+        "cases": cases,
+        "crops": crops or [],
+        "scoring": scoring or [],
+        "sounds": sounds or [],
+        "files": files or [],
+    }
     fixtures.write_text(json.dumps(data), encoding="utf-8")
 
     class Handler(SimpleHTTPRequestHandler):
         def translate_path(self, path: str) -> str:
             if path.split("?")[0] == "/fixtures.json":
                 return str(fixtures)
+            if path.startswith("/files/"):
+                return str(workdir / path.split("?")[0][len("/files/") :])
             return super().translate_path(path)
 
         def log_message(self, format: str, *args) -> None:
@@ -151,45 +171,24 @@ def run_parity(
         url = (
             f"http://127.0.0.1:{server.server_address[1]}/tests/parity.html?fixtures=/fixtures.json"
         )
-        page = ""
-        # Headless Edge now and then never exits at start-up: kill it and try again.
+        report = None
+        # Headless Edge now and then never shows the page: try again.
         for attempt in range(3):
-            page = dump_dom(browser, url, workdir / f"browser-profile-{attempt}")
-            if '<pre id="report">' in page and '<pre id="report">running' not in page:
+            report = page_result(browser, url, workdir / f"browser-profile-{attempt}", REPORT)
+            if report is not None:
                 break
     finally:
         server.shutdown()
         server.server_close()
-    match = re.search(r'<pre id="report">(.*?)</pre>', page, re.S)
-    assert match, f"no report from the browser:\n{page[-2000:]}"
-    return json.loads(html.unescape(match.group(1)))
+    assert report is not None, "no report from the browser"
+    return json.loads(report)
 
 
-def dump_dom(browser: str, url: str, profile: Path, timeout_s: float = 90) -> str:
-    """The page's DOM once its scripts are done, or "" if the browser hangs."""
-    proc = subprocess.Popen(
-        [
-            browser,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            f"--user-data-dir={profile}",
-            "--virtual-time-budget=60000",
-            "--dump-dom",
-            url,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        out, _ = proc.communicate(timeout=timeout_s)
-        return out.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
-        if os.name == "nt":  # also its renderer and GPU processes
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-        proc.kill()
-        proc.communicate()
-        return ""
+# The report once parity.html has written it.
+REPORT = (
+    "(() => { const r = document.getElementById('report'); "
+    "return r && r.textContent !== 'running' ? r.textContent : null; })()"
+)
 
 
 def _synthetic_cases() -> list[dict]:
@@ -233,6 +232,22 @@ def _synthetic_cases() -> list[dict]:
                 AnalysisConfig(handedness="auto", view_correction=mode, classifier=classifier),
             )
         )
+    # Impact sounds: swings without one dropped; quiet bounces before serves.
+    seq, _ = make_rally(DEMO_RALLY, seed=2)
+    shots = analyze(seq, AnalysisConfig()).shots
+    contacts = [s.time_s for s in shots]
+    slowest = sorted(range(len(shots)), key=lambda k: shots[k].swing_speed_ms)[:2]
+    heard = [sound.Impact(t + 0.12, -15.0 - k) for k, t in enumerate(contacts) if k not in slowest]
+    cases.append(fixture_case("sound-confirms", seq, AnalysisConfig(), heard))
+    cases.append(fixture_case("sound-partly", seq, AnalysisConfig(), heard[::3]))
+    stray = [sound.Impact(c + 1.5, -15.0) for c in contacts]
+    cases.append(fixture_case("sound-unrelated", seq, AnalysisConfig(), stray))
+    cases.append(fixture_case("sound-off", seq, AnalysisConfig(use_sound=False), heard))
+    bounces = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
+    seq = with_world(make_rally(bounces, interval_s=3.0, seed=4)[0], 0)
+    contacts = [s.time_s for s in analyze(seq, AnalysisConfig()).shots]
+    practice = [sound.Impact(t + 0.05, -20.0 if k % 2 else -33.0) for k, t in enumerate(contacts)]
+    cases.append(fixture_case("serve-practice-sound", seq, AnalysisConfig(), practice))
     # A slower swing shortly before an overhead one is a serve's preparation.
     specs = [
         SwingSpec("groundstroke", "forehand", "slice"),
@@ -288,6 +303,76 @@ def _crop_cases() -> list[dict]:
     return _clean(out)
 
 
+def _sound_cases() -> list[dict]:
+    """Soundtracks with what sound.py hears in them."""
+    out = []
+    for seed, cracks, thumps in (
+        (1, [(0.6, 0.5), (1.9, 0.2), (3.3, 0.6), (3.45, 0.4)], [(2.5, 0.6)]),
+        (2, [], []),
+        (3, [(0.05, 0.3), (4.9, 0.5)], []),
+    ):
+        x = make_soundtrack(5.0, cracks, thumps, sound.SAMPLE_RATE, seed)
+        found = sound.impacts(x)
+        times = [i.t for i in found]
+        contacts = [t - 0.13 for t in times] + [4.0]
+        delay = sound.sound_delay(contacts, times)
+        at = [sound.at_contact(c, found, delay) for c in contacts]
+        out.append(
+            {
+                "samples": x.tolist(),
+                "impacts": [asdict(i) for i in found],
+                "contacts": contacts,
+                "delay": delay,
+                "at": [None if i is None else asdict(i) for i in at],
+            }
+        )
+    return out
+
+
+def _sound_files(workdir: Path) -> list[dict]:
+    """Video files with a soundtrack (MP4 and QuickTime, as an iPhone records),
+    and one without: the phone must read the same impacts as ffmpeg."""
+    if shutil.which("ffmpeg") is None:
+        return []
+    rate = 44100
+    x16 = make_soundtrack(4.0, [(0.8, 0.5), (2.1, 0.4), (3.3, 0.6)], [(1.5, 0.5)], seed=5)
+    x = np.interp(np.arange(4 * rate) / rate, np.arange(len(x16)) / sound.SAMPLE_RATE, x16)
+    pcm = workdir / "sound.wav"
+    import wave
+
+    with wave.open(str(pcm), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(np.clip(x * 32767, -32768, 32767).astype("<i2").tobytes())
+    black = ["-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=4"]
+    out = []
+    for name, extra in (
+        ("clip.mp4", ["-c:a", "aac", "-ac", "1"]),
+        ("clip.mov", ["-c:a", "aac", "-ac", "2", "-ar", "48000"]),
+        ("late.mov", ["-c:a", "aac", "-ac", "2"]),  # sound starts 0.3 s in (edit list)
+        ("silent.mp4", ["-an"]),
+    ):
+        path = workdir / name
+        audio_in = [] if name == "silent.mp4" else ["-i", str(pcm)]
+        if name == "late.mov":
+            audio_in = ["-itsoffset", "0.3", *audio_in]
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", *black, *audio_in, "-c:v", "libx264", "-pix_fmt",
+             "yuv420p", *extra, "-shortest", str(path)],
+            check=True,
+        )  # fmt: skip
+        samples = sound.load_sound(path)
+        found = None if samples is None else sound.impacts(samples)
+        out.append(
+            {
+                "url": f"/files/{name}",
+                "impacts": None if found is None else [asdict(i) for i in found],
+            }
+        )
+    return out
+
+
 def _scoring_cases() -> list[dict]:
     rng = np.random.default_rng(11)
     formats = [
@@ -316,13 +401,28 @@ def _scoring_cases() -> list[dict]:
 @pytest.mark.skipif(find_browser() is None, reason="needs Edge or Chrome for headless JavaScript")
 def test_phone_matches_python(tmp_path):
     cases = _synthetic_cases()
-    report = run_parity(cases, find_browser(), tmp_path, _crop_cases(), _scoring_cases())
+    sounds = _sound_cases()
+    files = _sound_files(tmp_path)
+    report = run_parity(
+        cases, find_browser(), tmp_path, _crop_cases(), _scoring_cases(), sounds, files
+    )
     assert "error" not in report, report.get("error")
     assert report["cases"] == len(cases)
     assert report["failures"] == []
     assert report["resampleFailures"] == []
     assert report["crops"] == 40 and report["cropFailures"] == []
     assert report["scoring"] == 8 and report["scoringFailures"] == []
+    assert report["sounds"] == len(sounds) and report["soundFailures"] == []
+    assert report["files"] == len(files) and report["fileFailures"] == []
+    assert [len(f["impacts"] or []) for f in files] in ([], [3, 3, 3, 0])
+    # The sound cases confirm some swings, ignore unrelated sounds, and drop
+    # the quiet bounces before serves.
+    checks = {c["name"]: c["expected"]["sound"] for c in cases if c["impacts"] is not None}
+    assert checks["sound-confirms"]["used"] and checks["sound-confirms"]["dropped"] > 0
+    assert not checks["sound-partly"]["used"] and not checks["sound-unrelated"]["used"]
+    assert checks["sound-off"] is None
+    practice = next(c for c in cases if c["name"] == "serve-practice-sound")
+    assert [s["stroke"] for s in practice["expected"]["shots"]] == ["serve"] * 3
     # The 3D cases really exercise the view correction.
     corrected = {c["name"]: c["expected"]["view_corrected"] for c in cases if c["world"]}
     assert corrected == {
@@ -331,13 +431,15 @@ def test_phone_matches_python(tmp_path):
         "3d-yaw55-off-learned": False,
         "3d-yaw-70-on-learned": True,
         "3d-yaw55-auto-rules": True,
+        "serve-practice-sound": False,
         "serve-preparation-learned": False,
         "serve-preparation-rules": False,
     }
-    # The swings before the overheads were dropped as their preparation.
+    # The swings before the overheads were dropped as their preparation; the
+    # second overhead, 3.6 s after the first, is the next serve.
     for c in cases:
         if c["name"].startswith("serve-preparation"):
-            assert [s["stroke"] for s in c["expected"]["shots"]] == ["serve", "overhead"]
+            assert [s["stroke"] for s in c["expected"]["shots"]] == ["serve", "serve"]
     # Both classifiers are compared, the learned one with the 3D wrist inputs too.
     shots = [s for c in cases for s in c["expected"]["shots"]]
     assert any(s["model_inputs"] is None for s in shots)

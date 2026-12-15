@@ -75,6 +75,16 @@ def test_overhead_after_pause_is_serve_and_in_rally_is_overhead():
     assert strokes == ["serve", "groundstroke", "overhead"]
 
 
+def test_overheads_in_serve_practice_are_serves():
+    # Serves every 3 s: each one comes soon after another serve, so it is not a smash.
+    seq, _ = make_rally([SwingSpec("overhead")] * 3, interval_s=3.0)
+    strokes = [s.stroke for s in analyze_pose(seq, rules_config())]
+    assert strokes == ["serve"] * 3
+    # Without that rule only the pauses of 4 s or more make serves.
+    alone = rules_config().with_overrides(serve_after_serve_s=99.0)
+    assert [s.stroke for s in analyze_pose(seq, alone)] == ["serve", "overhead", "overhead"]
+
+
 def test_wrong_handedness_swaps_forehand_and_backhand():
     seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], "left", "behind")
     # Told the player is right-handed (and where the camera is), a lefty's

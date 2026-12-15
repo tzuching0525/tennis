@@ -199,7 +199,11 @@ def explain(x: list[float], cfg: AnalysisConfig) -> list[str]:
     kinds = {"groundstroke": "落地球", "volley": "截擊", "overhead": "過頭揮拍"}
     lines = ["擊球類型：" + pct(probabilities("kind", x), kinds)]
     if cls.stroke == "overhead":
-        lines[0] += f"（前面停頓 {cfg.serve_min_gap_s:g} 秒以上算發球，否則算高壓）"
+        lines[0] += (
+            f"（前面停頓 {cfg.serve_min_gap_s:g} 秒以上，"
+            f"或接在發球後 {cfg.serve_after_serve_s:g} 秒以上，"
+            "算發球；否則算高壓）"
+        )
     if cls.side is not None:
         sides = {"forehand": "正拍", "backhand": "反拍"}
         lines.append("正反拍：" + pct(probabilities("side", x), sides))

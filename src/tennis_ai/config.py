@@ -69,6 +69,16 @@ class AnalysisConfig:
     # serve's toss or take-back. On THETIS serves it removed 45% of the extra
     # detections; in real play it dropped another 0.6% of strokes.
     serve_preparation_s: float = 2.0
+    # Keep only swings that come with the sound of the ball on the strings, when
+    # the video has a soundtrack where some swing does (sound.py).
+    use_sound: bool = True
+    # The sound is trusted when at least this share of the faster half of the
+    # swings comes with an impact sound.
+    sound_min_heard: float = 0.7
+    # With sound: a swing this soon before an overhead one whose sound is this
+    # much quieter is the ball bounced before a serve, not a stroke.
+    serve_bounce_s: float = 5.0
+    bounce_quieter_db: float = 8.0
     reversal_speed_ratio: float = 0.2  # swing starts/ends where speed < ratio * peak
     max_backswing_s: float = 0.8
     max_followthrough_s: float = 0.8
@@ -94,6 +104,9 @@ class AnalysisConfig:
     lob_min_angle: float = 65.0
     lob_min_finish_height: float = 1.2
     serve_min_gap_s: float = 4.0  # an overhead after this long a pause is a serve
+    # In serve practice the serves come every 3 to 5 s: an overhead this long
+    # after a serve is the next serve.
+    serve_after_serve_s: float = 2.5
 
     def with_overrides(self, **overrides: object) -> AnalysisConfig:
         """Return a copy with the given (non-None) fields replaced."""

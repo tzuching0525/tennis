@@ -1,5 +1,6 @@
 // Stroke analysis from a pose sequence: a port of the Python package
-// (src/tennis_ai: pose.clean_pose, swing.*, classify.*, learned.*, pipeline.analyze).
+// (src/tennis_ai: pose.clean_pose, swing.*, classify.*, learned.*, pipeline.analyze;
+// sound.py is in sound.js).
 // Keep the two in step: tests/test_phone.py runs both on the same poses and
 // compares the shots.
 //
@@ -10,6 +11,7 @@
 // the origin, axes as the camera's (x right, y down, z away from the camera).
 
 import { MODEL } from './learned-model.js';
+import { atContact, soundDelay } from './sound.js';
 
 export const LANDMARKS = {
   nose: 0,
@@ -55,6 +57,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   wrist_dominance_window_s: 1.0,
   wrist_dominance_ratio: 1.5,
   serve_preparation_s: 2.0,
+  use_sound: true,
+  sound_min_heard: 0.7,
+  serve_bounce_s: 5.0,
+  bounce_quieter_db: 8.0,
   reversal_speed_ratio: 0.2,
   max_backswing_s: 0.8,
   max_followthrough_s: 0.8,
@@ -70,6 +76,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   lob_min_angle: 65.0,
   lob_min_finish_height: 1.2,
   serve_min_gap_s: 4.0,
+  serve_after_serve_s: 2.5,
 });
 export const ARM_TRAVEL_WINDOW_S = 0.1; // swing.ARM_TRAVEL_WINDOW_S
 
@@ -694,11 +701,16 @@ const signed = (v, digits) => (finite(v) && v >= 0 ? '+' : '') + fmt(v, digits);
 const g = (v) => String(v); // like Python's {:g} for these config values
 
 // classify.explain_swing
+function serveRule(cfg) {
+  return `（前面停頓 ${g(cfg.serve_min_gap_s)} 秒以上，或接在發球後 ${g(cfg.serve_after_serve_s)} 秒以上，`
+    + '算發球；否則算高壓）';
+}
+
 export function explainSwing(f, cfg = DEFAULT_CONFIG) {
   const h = f.contact_height_max;
   if (h >= cfg.overhead_min_height) {
     return [`擊球時手腕高度 ${fmt(h, 2)} ≥ ${g(cfg.overhead_min_height)} → 過頭揮拍`
-      + `（前面停頓 ${g(cfg.serve_min_gap_s)} 秒以上算發球，否則算高壓）`];
+      + serveRule(cfg)];
   }
   const steps = [`擊球時手腕高度 ${fmt(h, 2)} < ${g(cfg.overhead_min_height)} → 不是過頭揮拍`];
   const s = sideScore(f);
@@ -827,7 +839,7 @@ export function explainLearned(x, cfg = DEFAULT_CONFIG) {
   const cls = classifyLearned(x);
   const kinds = { groundstroke: '落地球', volley: '截擊', overhead: '過頭揮拍' };
   const lines = [`擊球類型：${pct(learnedProbabilities('kind', x), kinds)}`];
-  if (cls.stroke === 'overhead') lines[0] += `（前面停頓 ${g(cfg.serve_min_gap_s)} 秒以上算發球，否則算高壓）`;
+  if (cls.stroke === 'overhead') lines[0] += serveRule(cfg);
   if (cls.side !== null) {
     lines.push(`正反拍：${pct(learnedProbabilities('side', x), { forehand: '正拍', backhand: '反拍' })}`);
   }
@@ -888,10 +900,47 @@ export function makeShot(index, stroke, cls, features, cfg = DEFAULT_CONFIG) {
   };
 }
 
-// pipeline.real_strokes: the candidates ({ features, wrist, cls, inputs }, in
-// time order) that are strokes. Dropped: swings slower than minMs (m/s); those
-// next to a much faster one (its preparation or recovery); and slower ones
-// shortly before an overhead swing (a serve's toss and take-back).
+// pipeline.by_sound: the candidates an impact sound confirms (given its
+// loudness as impact_db), and a summary; all of them without impacts, with
+// sound checking off, or unless most of the faster half of the swings come
+// with an impact sound (else the ball is not heard and matches are chance).
+// pipeline.is_serve: an overhead at t is a serve at the start, after a pause,
+// or soon after another serve (serve practice); otherwise it is a smash.
+export function isServe(t, previous, cfg) {
+  if (!previous) return true;
+  const gap = t - previous.time_s;
+  return gap >= cfg.serve_min_gap_s || (previous.stroke === 'serve' && gap >= cfg.serve_after_serve_s);
+}
+
+export function bySound(candidates, impacts, cfg) {
+  if (!impacts || !cfg.use_sound) return { candidates, check: null };
+  const contacts = candidates.map((c) => c.features.contact_time_s);
+  const delay = soundDelay(contacts, impacts.map((i) => i.t));
+  const hits = contacts.map((t) => atContact(t, impacts, delay));
+  const kept = [];
+  candidates.forEach((c, k) => { if (hits[k]) kept.push({ ...c, impact_db: hits[k].db }); });
+  const speed = candidates.map((c) => (finite(c.wrist) ? c.wrist : 0));
+  const middle = speed.length ? [...speed].sort((a, b) => a - b)[Math.floor(speed.length / 2)] : 0;
+  const fast = hits.filter((h, k) => speed[k] >= middle);
+  const heard = fast.length ? fast.filter((h) => h).length / fast.length : 0;
+  const used = kept.length > 0 && heard >= cfg.sound_min_heard;
+  const check = {
+    impacts: impacts.length,
+    confirmed: kept.length,
+    dropped: candidates.length - kept.length,
+    delay_s: pyRound(delay * 100) / 100,
+    heard: pyRound(heard * 100) / 100,
+    used,
+  };
+  return { candidates: used ? kept : candidates, check };
+}
+
+// pipeline.real_strokes: the candidates ({ features, wrist, cls, inputs,
+// impact_db }, in time order) that are strokes. Dropped: swings slower than
+// minMs (m/s); those next to a much faster one (its preparation or recovery);
+// slower ones shortly before an overhead swing (a serve's toss and take-back);
+// and, by their sound, ones a little before an overhead swing that sound much
+// quieter than it (bouncing the ball before a serve).
 export function realStrokes(candidates, cfg, minMs) {
   const speed = candidates.map((c) => (finite(c.wrist) ? pyMin(c.wrist, MAX_WRIST_MS) : 0));
   const times = candidates.map((c) => c.features.contact_time_s);
@@ -900,8 +949,11 @@ export function realStrokes(candidates, cfg, minMs) {
     if (Math.abs(dt) <= cfg.wrist_dominance_window_s && speed[j] >= cfg.wrist_dominance_ratio * speed[i]) {
       return true;
     }
-    return candidates[j].cls.stroke === 'overhead' && candidates[i].cls.stroke !== 'overhead'
-      && dt > 0 && dt <= cfg.serve_preparation_s && speed[j] >= speed[i];
+    if (candidates[j].cls.stroke !== 'overhead' || candidates[i].cls.stroke === 'overhead') return false;
+    if (dt > 0 && dt <= cfg.serve_preparation_s && speed[j] >= speed[i]) return true;
+    const dbI = candidates[i].impact_db; const dbJ = candidates[j].impact_db;
+    return dbI != null && dbJ != null && dt > 0 && dt <= cfg.serve_bounce_s
+      && dbI <= dbJ - cfg.bounce_quieter_db;
   };
   return candidates.filter((c, i) => speed[i] >= minMs
     && !candidates.some((_, j) => j !== i && outdone(i, j)));
@@ -910,6 +962,7 @@ export function realStrokes(candidates, cfg, minMs) {
 // pipeline.analyze. options.orientation fixes the orientation and
 // options.view the camera angle (live analysis takes both from a longer
 // stretch than the window it analyses; undefined = estimate here).
+// options.impacts: the soundtrack's impact sounds ([{ t, db }], sound.js).
 export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const view = options.view !== undefined ? options.view
     : cfg.view_correction !== 'off' ? estimateView(seq) : null;
@@ -930,17 +983,15 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
       candidates.push({ features, wrist, cls: classifySwing(features, cfg), inputs: null });
     }
   }
+  const heard = bySound(candidates, options.impacts, cfg);
   // The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
   // estimated from the 2D pose and reads low, so only the comparison applies.
   const minMs = clean.world ? cfg.min_wrist_ms : 0;
   const shots = [];
-  let previousTime = null;
-  for (const { features, wrist, cls, inputs: x } of realStrokes(candidates, cfg, minMs)) {
+  let previous = null;
+  for (const { features, wrist, cls, inputs: x } of realStrokes(heard.candidates, cfg, minMs)) {
     let stroke = cls.stroke;
-    if (stroke === 'overhead'
-      && (previousTime === null || features.contact_time_s - previousTime >= cfg.serve_min_gap_s)) {
-      stroke = 'serve';
-    }
+    if (stroke === 'overhead' && isServe(features.contact_time_s, previous, cfg)) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
     shot.swing_speed_ms = wrist;
     if (x) {
@@ -951,10 +1002,10 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
       shot.ball_speed_kmh = ballSpeedKmh(stroke, wrist);
     }
     shots.push(shot);
-    previousTime = features.contact_time_s;
+    previous = shot;
   }
   rateByMotion(shots);
-  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected };
+  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected, sound: heard.check };
 }
 
 // ---------------------------------------------------------------- resampling

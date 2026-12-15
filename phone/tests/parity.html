@@ -12,6 +12,7 @@
 import { JOINT_NAMES, DEFAULT_CONFIG, analyze, resample } from '../core/analysis.js';
 import { cropAround, searchTiles } from '../core/pose-engine.js';
 import { Match } from '../core/scoring.js';
+import { atContact, findImpacts, soundDelay, videoImpacts } from '../core/sound.js';
 
 const TOL = 1e-6;
 const FEATURES = ['peak_speed', 'path_length', 'contact_height_max', 'path_angle_deg', 'y_end',
@@ -70,6 +71,7 @@ function compare(c, result) {
     problems.push(`view ${JSON.stringify(view)} != ${JSON.stringify(exp.view)}`);
   }
   if (result.view_corrected !== exp.view_corrected) problems.push(`view_corrected ${result.view_corrected}`);
+  if (!same(result.sound, exp.sound)) problems.push(`sound ${JSON.stringify(result.sound)} != ${JSON.stringify(exp.sound)}`);
   if (result.shots.length !== exp.shots.length) {
     problems.push(`${result.shots.length} shots != ${exp.shots.length}: `
       + `${result.shots.map((s) => s.contact_frame)} vs ${exp.shots.map((s) => s.contact_frame)}`);
@@ -109,6 +111,41 @@ function checkCrops(crops) {
   return failures;
 }
 
+const sameImpact = (a, b, tolT = 1e-9) => (a === null || b === null ? a === b
+  : Math.abs(a.t - b.t) <= tolT && close(a.db, b.db));
+
+function checkSounds(sounds) {
+  const failures = [];
+  sounds.forEach((c, i) => {
+    const got = findImpacts(Float32Array.from(c.samples));
+    if (got.length !== c.impacts.length || got.some((g, k) => !sameImpact(g, c.impacts[k]))) {
+      failures.push({ i, impacts: got, want: c.impacts });
+    }
+    const delay = soundDelay(c.contacts, c.impacts.map((x) => x.t));
+    if (!close(delay, c.delay)) failures.push({ i, delay, want: c.delay });
+    c.contacts.forEach((t, k) => {
+      const hit = atContact(t, c.impacts, c.delay);
+      if (!sameImpact(hit, c.at[k])) failures.push({ i, contact: t, hit, want: c.at[k] });
+    });
+  });
+  return failures;
+}
+
+// The soundtrack read out of a video file, against ffmpeg's: the same impacts,
+// at the same times give or take one level step (the decoders differ).
+async function checkFiles(files) {
+  const failures = [];
+  for (const f of files) {
+    const blob = await (await fetch(f.url)).blob();
+    const got = await videoImpacts(new File([blob], f.url.split('/').pop(), { type: blob.type }));
+    const ok = f.impacts === null ? got === null
+      : got !== null && got.length === f.impacts.length
+        && got.every((g, k) => Math.abs(g.t - f.impacts[k].t) <= 0.0081);
+    if (!ok) failures.push({ url: f.url, got: got && got.map((g) => g.t), want: f.impacts && f.impacts.map((g) => g.t) });
+  }
+  return failures;
+}
+
 function checkScoring(matches) {
   const failures = [];
   matches.forEach((m, i) => {
@@ -138,10 +175,10 @@ async function main() {
   for (const c of cases) {
     const cfg = { ...DEFAULT_CONFIG, ...c.config };
     const seq = toSequence(c);
-    const problems = compare(c, analyze(seq, cfg));
+    const problems = compare(c, analyze(seq, cfg, { impacts: c.impacts }));
     if (problems.length) report.failures.push({ name: c.name, problems: problems.slice(0, 6) });
     // Via the camera-frame path the labels and contact frames must still agree.
-    const again = analyze(viaResample(seq), cfg);
+    const again = analyze(viaResample(seq), cfg, { impacts: c.impacts });
     const want = c.expected.shots.map((s) => `${s.contact_frame}:${s.stroke}|${s.side || ''}|${s.spin || ''}`);
     const got = again.shots.map((s) => `${s.contact_frame}:${s.key}`);
     if (!same(got, want)) report.resampleFailures.push({ name: c.name, got, want });
@@ -151,6 +188,10 @@ async function main() {
     report.cropFailures = checkCrops(data.crops).slice(0, 10);
     report.scoring = data.scoring.length;
     report.scoringFailures = checkScoring(data.scoring).slice(0, 10);
+    report.sounds = data.sounds.length;
+    report.soundFailures = checkSounds(data.sounds).slice(0, 10);
+    report.files = data.files.length;
+    report.fileFailures = (await checkFiles(data.files)).slice(0, 10);
   }
   document.getElementById('report').textContent = JSON.stringify(report);
   document.title = 'done';
