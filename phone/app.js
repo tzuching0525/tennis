@@ -8,6 +8,7 @@ import {
 import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
 import { PoseEngine } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
+import { BallFinder } from './core/ball.js';
 import { Match } from './core/scoring.js';
 
 export const APP_VERSION = '0.1.0';
@@ -30,14 +31,21 @@ const store = {
 const SETTINGS_KEY = 'tennis-phone-settings';
 const SESSIONS_KEY = 'tennis-phone-sessions';
 const MATCH_KEY = 'tennis-phone-match';
+// impactSound replaced sound (on by default before): bouncing the ball on the
+// strings before a serve sounds like a hit, so the ball is looked for instead.
 const settings = {
-  hand: 'auto', model: 'full', view: 'auto', sound: true, voice: true, saySpeed: true, sayScore: true, speedScale: 1,
+  hand: 'auto', model: 'full', view: 'auto', impactSound: false, ball: true,
+  voice: true, saySpeed: true, sayScore: true, speedScale: 1,
   ...store.get(SETTINGS_KEY, {}),
 };
+delete settings.sound;
 const saveSettings = () => store.set(SETTINGS_KEY, settings);
 
 function analysisConfig() {
-  return { ...DEFAULT_CONFIG, handedness: settings.hand, view_correction: settings.view, use_sound: settings.sound };
+  return {
+    ...DEFAULT_CONFIG, handedness: settings.hand, view_correction: settings.view,
+    use_sound: settings.impactSound, use_ball: settings.ball,
+  };
 }
 
 const NOT_A_SHOT = 'none';
@@ -500,15 +508,16 @@ async function analyzeVideoFile(file) {
     });
     $('video-stage').hidden = false;
     // The soundtrack is read alongside (it takes a second or two).
-    const heard = settings.sound ? videoImpacts(file).catch((err) => { console.warn(err); return null; })
+    const heard = settings.impactSound ? videoImpacts(file).catch((err) => { console.warn(err); return null; })
       : Promise.resolve(null);
-    const { frames, frameInterval } = await decodePoses(player, engine);
+    const balls = settings.ball ? ballFinder(player) : null;
+    const { frames, frameInterval } = await decodePoses(player, engine, balls);
     const w = player.videoWidth; const h = player.videoHeight;
     // At most ANALYSIS_FPS, as the Python web page does (and as the learned
     // models were trained).
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const seq = resample(frames, fps, w, h, 0, player.duration);
-    const result = analyze(seq, analysisConfig(), { impacts: await heard });
+    const result = analyze(seq, analysisConfig(), { impacts: await heard, balls: balls && balls.finish() });
     showVideoResult(file.name, result, frames);
     return { result, frames };
   } catch (err) {
@@ -527,19 +536,34 @@ function seekTo(player, t) {
   });
 }
 
+// Looks for the ball around the player in the frames the pose model gets
+// (ball.js): the region is drawn from the video, scaled down, on a canvas.
+function ballFinder(player) {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  return new BallFinder(player.videoWidth, player.videoHeight, (box) => {
+    if (canvas.width !== box.w || canvas.height !== box.h) { canvas.width = box.w; canvas.height = box.h; }
+    ctx.drawImage(player, box.x0, box.y0, box.width, box.height, 0, 0, box.w, box.h);
+    return ctx.getImageData(0, 0, box.w, box.h);
+  });
+}
+
 // Plays the video (slowly enough for the pose model) and finds the player in
 // the frames it gets, at most ANALYSIS_FPS a second of video, then goes back
 // for those it missed. Seeking is slow on a phone, so the playback rate is set
 // for the pose model to keep up and few frames need it.
+// balls (a BallFinder or null) is given the frames in time order: those
+// filled in afterwards are skipped by it, except at the end.
 // Returns { frames: [{ t, pts, world }] in time order, frameInterval: s }.
-async function decodePoses(player, engine) {
+async function decodePoses(player, engine, balls = null) {
   const frames = [];
   const w = player.videoWidth; const h = player.videoHeight;
   const duration = player.duration;
   let cost = 0.05; // seconds per detection, averaged
-  const detectAt = (t) => {
+  const detectAt = (t, withBall = true) => {
     const start = performance.now();
     const r = engine.detect(player, w, h, t);
+    if (balls && withBall) balls.add(t, r ? r.points : null);
     cost = 0.8 * cost + 0.2 * ((performance.now() - start) / 1000);
     return { t, pts: r ? r.joints : null, world: r ? r.world : null };
   };
@@ -551,7 +575,7 @@ async function decodePoses(player, engine) {
   // The first run on the GPU compiles its shaders and can take seconds:
   // do it before playing, or the start of the video goes by unanalysed.
   await seekTo(player, 0);
-  detectAt(0);
+  detectAt(0, false);
   engine.reset();
 
   // The video's frame interval: time between callbacks over the number of
@@ -626,10 +650,19 @@ async function decodePoses(player, engine) {
 
 // What the soundtrack did (pipeline.by_sound).
 function soundNote(check) {
-  if (!check) return settings.sound ? '讀不到影片的聲音，只用動作判斷' : '';
+  if (!check) return settings.impactSound ? '讀不到影片的聲音，只用動作判斷' : '';
   if (!check.used) return '影片裡聽不到擊球聲，只用動作判斷';
   return `用擊球聲確認了 ${check.confirmed} 次揮拍，略過 ${check.dropped} 次沒有擊球聲的動作`;
 }
+
+// What the ball did (pipeline.by_ball).
+function ballNote(check) {
+  if (!check) return '';
+  if (!check.used) return '影片裡看不清楚球被打出去，只用動作判斷';
+  return `看到 ${check.confirmed} 次揮拍把球打出去，略過 ${check.dropped} 次沒打到球的動作`;
+}
+
+const notesOf = (s) => [s.view, s.ball, s.sound].filter(Boolean).join('；');
 
 function showVideoResult(name, result, frames) {
   vid.result = result;
@@ -637,6 +670,7 @@ function showVideoResult(name, result, frames) {
   vid.session = {
     id: `video-${Date.now()}`, kind: 'video', name, date: new Date().toISOString(),
     view: describeView(result.view, result.view_corrected), sound: soundNote(result.sound),
+    ball: ballNote(result.ball),
     shots: vid.shots.map(({ shot, ...rest }) => rest),
   };
   const detected = frames.length ? frames.filter((f) => f.pts).length / frames.length : 0;
@@ -647,11 +681,11 @@ function showVideoResult(name, result, frames) {
   player.currentTime = 0;
   player.playbackRate = Number($('video-rate').value);
   renderVideoShots();
-  const notes = [vid.session.view, `找到球員的畫面 ${Math.round(100 * detected)}%`, vid.session.sound];
+  const notes = [vid.session.view, `找到球員的畫面 ${Math.round(100 * detected)}%`, vid.session.ball, vid.session.sound];
   if (detected < 0.5) notes.push('球員在畫面中太小或被擋住時會漏抓：可以拍近一點，或讓球員占畫面高度 1/4 以上');
   renderSummary($('video-summary'), vid.session.shots, notes.filter(Boolean).join('；'));
   reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.pts).length,
-    view: vid.session.view, sound: result.sound, shots: vid.session.shots,
+    view: vid.session.view, sound: result.sound, ball: result.ball, shots: vid.session.shots,
     poses: params.has('dump') ? frames.map((f) => [f.t, f.pts && Array.from(f.pts), f.world && Array.from(f.world)]) : undefined });
 }
 
@@ -684,7 +718,7 @@ function renderVideoShots() {
       onFix: () => {
         vid.session.shots[i].fixed = s.fixed;
         saveSession(vid.session);
-        renderSummary($('video-summary'), vid.session.shots, [vid.session.view, vid.session.sound].filter(Boolean).join('；'));
+        renderSummary($('video-summary'), vid.session.shots, notesOf(vid.session));
         renderVideoMarks();
       },
       onClick: () => jumpToShot(s),
@@ -905,7 +939,7 @@ function showSessionDetail(s) {
   const h = document.createElement('h2');
   h.textContent = `${s.name}（${new Date(s.date).toLocaleString('zh-TW')}）`;
   const summary = document.createElement('div');
-  renderSummary(summary, s.shots, [s.view, s.sound].filter(Boolean).join('；'));
+  renderSummary(summary, s.shots, notesOf(s));
   const list = document.createElement('ol');
   list.className = 'shot-list';
   list.append(...s.shots.map((shot) => shotRow(shot)));
@@ -949,7 +983,8 @@ function bindSetting(id, key, parse = (v) => v) {
 bindSetting('set-hand', 'hand');
 bindSetting('set-model', 'model');
 bindSetting('set-view', 'view');
-bindSetting('set-sound', 'sound');
+bindSetting('set-ball', 'ball');
+bindSetting('set-sound', 'impactSound');
 bindSetting('set-voice', 'voice');
 bindSetting('set-say-speed', 'saySpeed');
 bindSetting('set-say-score', 'sayScore');
@@ -1007,6 +1042,8 @@ if (params.has('test')) {
         frames: out.frames.length,
         found: out.frames.filter((f) => f.pts).length,
         corrected: out.result.view_corrected,
+        ball: out.result.ball,
+        sound: out.result.sound,
         shots: out.result.shots.map((x) => ({
           t: x.time_s, stroke: x.stroke, side: x.side, spin: x.spin, peak: x.features.peak_speed,
         })),

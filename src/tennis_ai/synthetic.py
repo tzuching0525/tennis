@@ -11,12 +11,16 @@ the hand-set rules, not the models learned from real players: analyse them with
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 from .config import AnalysisConfig
 from .pose import LANDMARKS, NUM_LANDMARKS, PoseSequence
+
+if TYPE_CHECKING:
+    from .ball import BallFrame
 
 Keyframes = list[tuple[float, float, float]]  # (t, x, y)
 
@@ -284,3 +288,42 @@ def make_soundtrack(
         k = np.arange(n)
         x[i : i + n] += amp * np.sin(2 * np.pi * 120 * k / rate) * np.exp(-k / (0.01 * rate))
     return x.astype(np.float32)
+
+
+def make_ball_frames(
+    seq: PoseSequence,
+    hits: list[float],
+    fps: float = 30.0,
+    still: list[tuple[float, float]] = (),
+    leave_torso_per_s: float = 25.0,
+) -> list[BallFrame]:
+    """Ball blobs as ball.BallFinder reports them, about fps frames a second.
+
+    For each contact time in hits the ball comes down to the racket (a serve's
+    toss, a torso length above the right wrist) and leaves it fast, up and to
+    the side; still holds (x, y) pixels of yellow things that do not move.
+    """
+    from .ball import BallFrame, Blob
+
+    out = []
+    for k in range(int(seq.duration_s * fps)):
+        t = k / fps
+        blobs = [Blob(x, y, 0.15, 1.0) for x, y in still]
+        for c in hits:
+            dt = t - c
+            if not -0.3 <= dt <= 0.3:
+                continue
+            f = min(round(c * seq.fps), seq.num_frames - 1)
+            kp = seq.keypoints[f]
+            shoulders = (kp[LANDMARKS["left_shoulder"]] + kp[LANDMARKS["right_shoulder"]]) / 2
+            hips = (kp[LANDMARKS["left_hip"]] + kp[LANDMARKS["right_hip"]]) / 2
+            torso = float(np.linalg.norm(shoulders - hips))
+            x, y = kp[LANDMARKS["right_wrist"]] + (0.0, -torso)
+            if dt < 0:  # falling from the toss at 5 torso lengths a second
+                y += 5.0 * torso * dt
+            else:
+                step = leave_torso_per_s * torso * dt
+                x, y = x + 0.95 * step, y - 0.3 * step
+            blobs.append(Blob(float(x), float(y), 0.13, 1.0))
+        out.append(BallFrame(t, tuple(sorted(blobs, key=lambda b: (b.y, b.x)))))
+    return out

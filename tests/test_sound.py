@@ -16,6 +16,8 @@ from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally, make_soundtra
 
 RATE = sound.SAMPLE_RATE
 
+ON = AnalysisConfig(use_sound=True)  # off by default
+
 
 def soundtrack(seconds, cracks=(), thumps=(), seed=0):
     return make_soundtrack(seconds, cracks, thumps, RATE, seed)
@@ -64,7 +66,7 @@ def test_swings_without_an_impact_sound_are_dropped():
     seq, contacts, by_speed = _rally()
     heard = sorted(by_speed[2:])  # all but the two slowest swings
     impacts = [sound.Impact(contacts[k] + 0.12, -15.0) for k in heard]
-    result = analyze(seq, AnalysisConfig(), impacts)
+    result = analyze(seq, ON, impacts)
     assert [s.time_s for s in result.shots] == [contacts[k] for k in heard]
     assert result.sound == {
         "impacts": len(heard),
@@ -80,12 +82,12 @@ def test_sound_is_ignored_unless_it_lines_up_with_the_swings():
     seq, contacts, by_speed = _rally()
     # Music or a far-away camera: sounds that match only some of the swings.
     few = [sound.Impact(contacts[k] + 0.12, -15.0) for k in sorted(by_speed[-4:-1])]
-    result = analyze(seq, AnalysisConfig(), few)
+    result = analyze(seq, ON, few)
     assert [s.time_s for s in result.shots] == contacts
     assert result.sound["used"] is False and result.sound["confirmed"] == 3
     assert result.sound["heard"] < AnalysisConfig().sound_min_heard
     stray = [sound.Impact(c + 1.5, -15.0) for c in contacts]
-    result = analyze(seq, AnalysisConfig(), stray)
+    result = analyze(seq, ON, stray)
     assert len(result.shots) == len(contacts) and result.sound["confirmed"] == 0
     all_heard = [sound.Impact(c + 0.12, -15.0) for c in contacts]
     result = analyze(seq, AnalysisConfig(use_sound=False), all_heard)
@@ -118,7 +120,7 @@ def test_serve_practice_keeps_only_the_serves():
     """Serves with the ball bounced (quietly) a few seconds before each."""
     specs = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
     seq, times = make_rally(specs, interval_s=3.0, seed=4)
-    cfg = AnalysisConfig()
+    cfg = ON
     contacts = [s.time_s for s in analyze(seq, cfg).shots]
     assert len(contacts) == 6
     impacts = [sound.Impact(t + 0.05, -20.0 if k % 2 else -33.0) for k, t in enumerate(contacts)]
@@ -132,7 +134,7 @@ def test_serve_practice_keeps_only_the_serves():
 
 def test_by_sound_marks_the_loudness():
     cands = [_candidate(1.0, "groundstroke", 5.0, None), _candidate(3.0, "volley", 3.0, None)]
-    kept, check = by_sound(cands, [sound.Impact(1.03, -18.0)], AnalysisConfig())
+    kept, check = by_sound(cands, [sound.Impact(1.03, -18.0)], ON)
     assert [c.impact_db for c in kept] == [-18.0]
     assert check["confirmed"] == 1 and check["dropped"] == 1
 

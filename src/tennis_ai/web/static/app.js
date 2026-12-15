@@ -300,9 +300,17 @@ function renderSummary() {
     chip.textContent = `${label} ×${n}`;
     box.append(chip);
   }
-  const notes = [state.result.view, soundNote(state.result.sound)].filter(Boolean);
+  const notes = [state.result.view, ballNote(state.result.ball), soundNote(state.result.sound)]
+    .filter(Boolean);
   $('count').textContent = `AI 抓到 ${state.result.shots.length} 拍`
     + (notes.length ? `（${notes.join('；')}）` : '');
+}
+
+// What the ball did (pipeline.by_ball).
+function ballNote(check) {
+  if (!check) return '';
+  if (!check.used) return '影片裡看不清楚球被打出去，只用動作判斷';
+  return `看到 ${check.confirmed} 次揮拍把球打出去，略過 ${check.dropped} 次沒打到球的動作`;
 }
 
 // What the soundtrack did (pipeline.by_sound).

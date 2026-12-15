@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .ball import BallFinder
 from .pose import LANDMARKS, NUM_LANDMARKS, SKELETON_EDGES, PoseSequence
 
 MODEL_URLS = {
@@ -182,10 +183,13 @@ def extract_pose(
     progress: bool = True,
     target_fps: float | None = None,
     on_progress: ProgressCallback | None = None,
+    find_ball: bool = True,
 ) -> PoseSequence:
     """Run MediaPipe pose on the frames and keep one player (the nearest one).
 
     A player who looks small in the frame is followed on a zoomed-in crop.
+    With find_ball, the ball is looked for around the player as well
+    (PoseSequence.balls, see ball.py).
 
     target_fps: process only every n-th frame so that roughly this rate is
     left (a 60 fps phone video at target 30 takes half the time).
@@ -228,6 +232,7 @@ def extract_pose(
     forget_after = round(fps * 0.5)  # re-acquire the nearest player after this many misses
     search_every = max(1, round(fps * SEARCH_EVERY_S))
     crop: Box | None = None
+    balls: BallFinder | None = None
     crop_mode = vision.RunningMode.VIDEO if CROP_TRACKING else vision.RunningMode.IMAGE
     with (
         vision.PoseLandmarker.create_from_options(options(vision.RunningMode.VIDEO)) as tracker,
@@ -252,6 +257,7 @@ def extract_pose(
                 break
             if not width:
                 height, width = frame.shape[:2]
+                balls = BallFinder(width, height) if find_ball else None
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             timestamp_ms = int(round(i * 1000.0 / fps))
             crop = _crop_around(previous, width, height, crop) if previous is not None else None
@@ -277,6 +283,8 @@ def extract_pose(
             frames_kp.append(kp)
             frames_vis.append(vis)
             frames_world.append(world)
+            if balls is not None:
+                balls.add(i / fps, rgb, kp)
             i += 1
             for _ in range(stride - 1):
                 cap.grab()
@@ -291,7 +299,13 @@ def extract_pose(
     if not frames_kp:
         raise ValueError(f"No frames could be read from {video_path}")
     return PoseSequence(
-        np.stack(frames_kp), fps, width, height, np.stack(frames_vis), np.stack(frames_world)
+        np.stack(frames_kp),
+        fps,
+        width,
+        height,
+        np.stack(frames_vis),
+        np.stack(frames_world),
+        balls.finish() if balls is not None else None,
     )
 
 

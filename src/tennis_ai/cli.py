@@ -123,6 +123,14 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             if check["used"]
             else "擊球聲：和揮拍對不上，只用動作判斷"
         )
+    if result.ball is not None:
+        check = result.ball
+        print(
+            f"球：看到 {check['confirmed']} 次揮拍把球打出去，"
+            f"略過 {check['dropped']} 次沒打到球的動作"
+            if check["used"]
+            else "球：影片裡看不清楚球，只用動作判斷"
+        )
     shots = result.shots
     print_shots(shots)
     _maybe_evaluate(args.labels, shots)

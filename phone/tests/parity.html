@@ -13,6 +13,7 @@ import { JOINT_NAMES, DEFAULT_CONFIG, analyze, resample } from '../core/analysis
 import { cropAround, searchTiles } from '../core/pose-engine.js';
 import { Match } from '../core/scoring.js';
 import { atContact, findImpacts, soundDelay, videoImpacts } from '../core/sound.js';
+import { ballBox, findBlobs } from '../core/ball.js';
 
 const TOL = 1e-6;
 const FEATURES = ['peak_speed', 'path_length', 'contact_height_max', 'path_angle_deg', 'y_end',
@@ -72,6 +73,7 @@ function compare(c, result) {
   }
   if (result.view_corrected !== exp.view_corrected) problems.push(`view_corrected ${result.view_corrected}`);
   if (!same(result.sound, exp.sound)) problems.push(`sound ${JSON.stringify(result.sound)} != ${JSON.stringify(exp.sound)}`);
+  if (!same(result.ball, exp.ball)) problems.push(`ball ${JSON.stringify(result.ball)} != ${JSON.stringify(exp.ball)}`);
   if (result.shots.length !== exp.shots.length) {
     problems.push(`${result.shots.length} shots != ${exp.shots.length}: `
       + `${result.shots.map((s) => s.contact_frame)} vs ${exp.shots.map((s) => s.contact_frame)}`);
@@ -107,6 +109,51 @@ function checkCrops(crops) {
     if (!same(got, c.crop)) failures.push({ i, crop: got, want: c.crop });
     if (!same(gotMoved, c.crop_moved)) failures.push({ i, moved: gotMoved, want: c.crop_moved });
     if (!same(searchTiles(c.width, c.height), c.tiles)) failures.push({ i, tiles: true });
+  });
+  return failures;
+}
+
+// The ball region around a pose, and kept for a pose that moved a little.
+function sameBox(a, b) {
+  if (a === null || b === null) return a === b;
+  return ['x0', 'y0', 'width', 'height', 'w', 'h'].every((k) => a[k] === b[k])
+    && ['scale', 'hipX', 'hipY', 'torso'].every((k) => close(a[k], b[k]));
+}
+
+function checkBoxes(boxes) {
+  const failures = [];
+  boxes.forEach((c, i) => {
+    const got = ballBox(arr(c.points), c.width, c.height);
+    if (!sameBox(got, c.box)) failures.push({ i, box: got, want: c.box });
+    const moved = ballBox(arr(c.moved), c.width, c.height, got);
+    if (!sameBox(moved, c.box_moved)) failures.push({ i, moved, want: c.box_moved });
+  });
+  return failures;
+}
+
+// A region sent as base64 RGB, as getImageData would give it (RGBA).
+function region(b64, width, height) {
+  const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+  const data = new Uint8ClampedArray(4 * width * height);
+  for (let i = 0; i < width * height; i++) {
+    data[4 * i] = bytes[3 * i]; data[4 * i + 1] = bytes[3 * i + 1]; data[4 * i + 2] = bytes[3 * i + 2];
+    data[4 * i + 3] = 255;
+  }
+  return { data, width, height };
+}
+
+const sameBlobs = (a, b) => a.length === b.length
+  && a.every((x, k) => ['x', 'y', 'size', 'aspect'].every((f) => close(x[f], b[k][f])));
+
+function checkBlobs(cases) {
+  const failures = [];
+  cases.forEach((c, i) => {
+    const [before, now, after] = [c.before, c.now, c.after].map((b) => region(b, c.width, c.height));
+    const kp = arr(c.points);
+    const got = findBlobs(now, c.box, kp);
+    if (!sameBlobs(got, c.blobs)) failures.push({ i, blobs: got, want: c.blobs });
+    const moved = findBlobs(now, c.box, kp, before, after);
+    if (!sameBlobs(moved, c.blobs_moved)) failures.push({ i, moved, want: c.blobs_moved });
   });
   return failures;
 }
@@ -175,10 +222,11 @@ async function main() {
   for (const c of cases) {
     const cfg = { ...DEFAULT_CONFIG, ...c.config };
     const seq = toSequence(c);
-    const problems = compare(c, analyze(seq, cfg, { impacts: c.impacts }));
+    const options = { impacts: c.impacts, balls: c.balls };
+    const problems = compare(c, analyze(seq, cfg, options));
     if (problems.length) report.failures.push({ name: c.name, problems: problems.slice(0, 6) });
     // Via the camera-frame path the labels and contact frames must still agree.
-    const again = analyze(viaResample(seq), cfg, { impacts: c.impacts });
+    const again = analyze(viaResample(seq), cfg, options);
     const want = c.expected.shots.map((s) => `${s.contact_frame}:${s.stroke}|${s.side || ''}|${s.spin || ''}`);
     const got = again.shots.map((s) => `${s.contact_frame}:${s.key}`);
     if (!same(got, want)) report.resampleFailures.push({ name: c.name, got, want });
@@ -192,6 +240,10 @@ async function main() {
     report.soundFailures = checkSounds(data.sounds).slice(0, 10);
     report.files = data.files.length;
     report.fileFailures = (await checkFiles(data.files)).slice(0, 10);
+    report.boxes = (data.boxes || []).length;
+    report.boxFailures = checkBoxes(data.boxes || []).slice(0, 10);
+    report.blobs = (data.blobs || []).length;
+    report.blobFailures = checkBlobs(data.blobs || []).slice(0, 10);
   }
   document.getElementById('report').textContent = JSON.stringify(report);
   document.title = 'done';

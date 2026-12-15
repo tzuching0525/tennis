@@ -59,6 +59,7 @@ class PoseSequence:
     height: int
     visibility: np.ndarray | None = None  # (T, 33), 0..1
     world: np.ndarray | None = None  # (T, 33, 3) metres
+    balls: list | None = None  # ball.BallFrame of the analysed frames, when looked for
 
     def __post_init__(self) -> None:
         self.keypoints = np.asarray(self.keypoints, dtype=np.float64)
@@ -96,13 +97,27 @@ class PoseSequence:
             fps=self.fps,
             width=self.width,
             height=self.height,
+            **self._ball_arrays(),
         )
+
+    def _ball_arrays(self) -> dict:
+        if self.balls is None:
+            return {}
+        from .ball import frames_to_array
+
+        times, rows = frames_to_array(self.balls)
+        return {"ball_times": times, "ball_blobs": rows}
 
     @classmethod
     def load(cls, path: str | Path) -> PoseSequence:
         with np.load(path) as data:
             vis = data["visibility"]
             world = data["world"] if "world" in data else np.empty(0)
+            balls = None
+            if "ball_times" in data:
+                from .ball import frames_from_array
+
+                balls = frames_from_array(data["ball_times"], data["ball_blobs"])
             return cls(
                 keypoints=data["keypoints"],
                 fps=float(data["fps"]),
@@ -110,6 +125,7 @@ class PoseSequence:
                 height=int(data["height"]),
                 visibility=vis if vis.size else None,
                 world=world if world.size else None,
+                balls=balls,
             )
 
 

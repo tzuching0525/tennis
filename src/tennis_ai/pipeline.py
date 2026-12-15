@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from . import learned, sound
+from . import ball, learned, sound
 from .classify import StrokeClass, classify_swing, shot_label
 from .config import AnalysisConfig
 from .pose import PoseSequence, clean_pose
@@ -94,6 +94,8 @@ class Analysis:
     # With a soundtrack: how many swings an impact sound confirmed, how many
     # it ruled out, and how late the sound was (s).
     sound: dict | None = None
+    # With the ball looked for: how many swings sent it away, how many did not.
+    ball: dict | None = None
 
 
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
@@ -104,14 +106,19 @@ def analyze(
     seq: PoseSequence,
     cfg: AnalysisConfig | None = None,
     impacts: list[sound.Impact] | None = None,
+    balls: list[ball.BallFrame] | None = None,
 ) -> Analysis:
     """Shots plus what the display needs: the detected orientation and the cleaned pose.
 
     impacts: the impact sounds in the video's soundtrack (sound.impacts), or None
     without one. When some swing lines up with one, swings without an impact
     sound are not strokes.
+    balls: the ball looked for in the video (ball.BallFinder), or None. When the
+    ball is seen leaving the racket, swings that do not send it away are not
+    strokes. Taken from the pose (seq.balls) when not given.
     """
     cfg = cfg or AnalysisConfig()
+    balls = seq.balls if balls is None else balls
     view = estimate_view(seq.world) if cfg.view_correction != "off" else None
     corrected = view is not None and (
         cfg.view_correction == "on"
@@ -139,6 +146,7 @@ def analyze(
             candidates.append(Candidate(feats, wrist, classify_swing(feats, cfg), None))
 
     candidates, sound_check = by_sound(candidates, impacts, cfg)
+    candidates, ball_check = by_ball(candidates, balls, shown, cfg)
 
     # The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
     # estimated from the 2D pose and reads low, so only the comparison applies.
@@ -162,7 +170,7 @@ def analyze(
         previous = shot
 
     _rate_by_motion(shots)
-    return Analysis(shots, motion.orientation, shown, view, corrected, sound_check)
+    return Analysis(shots, motion.orientation, shown, view, corrected, sound_check, ball_check)
 
 
 def is_serve(t: float, previous: Shot | None, cfg: AnalysisConfig) -> bool:
@@ -195,10 +203,7 @@ def by_sound(
     delay = sound.sound_delay(contacts, [i.t for i in impacts])
     hits = [sound.at_contact(t, impacts, delay) for t in contacts]
     kept = [replace(c, impact_db=h.db) for c, h in zip(candidates, hits, strict=True) if h]
-    speed = [c.wrist_ms if math.isfinite(c.wrist_ms) else 0.0 for c in candidates]
-    middle = sorted(speed)[len(speed) // 2] if speed else 0.0
-    fast = [h is not None for h, v in zip(hits, speed, strict=True) if v >= middle]
-    heard = sum(fast) / len(fast) if fast else 0.0
+    heard = faster_half_share(candidates, [h is not None for h in hits])
     used = bool(kept) and heard >= cfg.sound_min_heard
     check = {
         "impacts": len(impacts),
@@ -209,6 +214,43 @@ def by_sound(
         "used": used,
     }
     return (kept, check) if used else (candidates, check)
+
+
+def by_ball(
+    candidates: list[Candidate],
+    frames: list[ball.BallFrame] | None,
+    pose: PoseSequence,
+    cfg: AnalysisConfig,
+) -> tuple[list[Candidate], dict | None]:
+    """The candidates that sent the ball away (ball.hit), and a summary.
+
+    pose is the player as filmed (cleaned). Left as they are when the ball was
+    not looked for, with ball checking off, or when the ball is not seen
+    leaving the racket in most of the faster half of the swings: then it is
+    too small, too blurred or hidden in this video, and missing it says little.
+    """
+    if frames is None or not cfg.use_ball:
+        return candidates, None
+    seen = [ball.hit(frames, pose, c.features.contact_time_s) for c in candidates]
+    kept = [c for c, s in zip(candidates, seen, strict=True) if s]
+    share = faster_half_share(candidates, seen)
+    used = bool(kept) and share >= cfg.ball_min_seen
+    check = {
+        "frames": len(frames),
+        "confirmed": len(kept),
+        "dropped": len(candidates) - len(kept),
+        "seen": round(share, 2),
+        "used": used,
+    }
+    return (kept, check) if used else (candidates, check)
+
+
+def faster_half_share(candidates: list[Candidate], flags: list[bool]) -> float:
+    """The share of the faster half of the candidates (by wrist speed) that are flagged."""
+    speed = [c.wrist_ms if math.isfinite(c.wrist_ms) else 0.0 for c in candidates]
+    middle = sorted(speed)[len(speed) // 2] if speed else 0.0
+    fast = [f for f, v in zip(flags, speed, strict=True) if v >= middle]
+    return sum(fast) / len(fast) if fast else 0.0
 
 
 def real_strokes(

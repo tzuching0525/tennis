@@ -1,6 +1,6 @@
 // Stroke analysis from a pose sequence: a port of the Python package
 // (src/tennis_ai: pose.clean_pose, swing.*, classify.*, learned.*, pipeline.analyze;
-// sound.py is in sound.js).
+// sound.py is in sound.js, ball.py in ball.js).
 // Keep the two in step: tests/test_phone.py runs both on the same poses and
 // compares the shots.
 //
@@ -11,6 +11,7 @@
 // the origin, axes as the camera's (x right, y down, z away from the camera).
 
 import { MODEL } from './learned-model.js';
+import { ballHit } from './ball.js';
 import { atContact, soundDelay } from './sound.js';
 
 export const LANDMARKS = {
@@ -57,10 +58,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   wrist_dominance_window_s: 1.0,
   wrist_dominance_ratio: 1.5,
   serve_preparation_s: 2.0,
-  use_sound: true,
+  use_sound: false,
   sound_min_heard: 0.7,
   serve_bounce_s: 5.0,
   bounce_quieter_db: 8.0,
+  use_ball: true,
+  ball_min_seen: 0.5,
   reversal_speed_ratio: 0.2,
   max_backswing_s: 0.8,
   max_followthrough_s: 0.8,
@@ -919,10 +922,7 @@ export function bySound(candidates, impacts, cfg) {
   const hits = contacts.map((t) => atContact(t, impacts, delay));
   const kept = [];
   candidates.forEach((c, k) => { if (hits[k]) kept.push({ ...c, impact_db: hits[k].db }); });
-  const speed = candidates.map((c) => (finite(c.wrist) ? c.wrist : 0));
-  const middle = speed.length ? [...speed].sort((a, b) => a - b)[Math.floor(speed.length / 2)] : 0;
-  const fast = hits.filter((h, k) => speed[k] >= middle);
-  const heard = fast.length ? fast.filter((h) => h).length / fast.length : 0;
+  const heard = fasterHalfShare(candidates, hits.map((h) => !!h));
   const used = kept.length > 0 && heard >= cfg.sound_min_heard;
   const check = {
     impacts: impacts.length,
@@ -933,6 +933,33 @@ export function bySound(candidates, impacts, cfg) {
     used,
   };
   return { candidates: used ? kept : candidates, check };
+}
+
+// pipeline.by_ball: the candidates that sent the ball away, and a summary.
+// pose is the cleaned pose as filmed; frames the ball frames (ball.js).
+export function byBall(candidates, frames, pose, cfg) {
+  if (!frames || !cfg.use_ball) return { candidates, check: null };
+  const seen = candidates.map((c) => ballHit(frames, pose, c.features.contact_time_s));
+  const kept = candidates.filter((c, k) => seen[k]);
+  const share = fasterHalfShare(candidates, seen);
+  const used = kept.length > 0 && share >= cfg.ball_min_seen;
+  const check = {
+    frames: frames.length,
+    confirmed: kept.length,
+    dropped: candidates.length - kept.length,
+    seen: pyRound(share * 100) / 100,
+    used,
+  };
+  return { candidates: used ? kept : candidates, check };
+}
+
+// pipeline.faster_half_share: the share of the faster half of the candidates
+// (by wrist speed) that are flagged.
+export function fasterHalfShare(candidates, flags) {
+  const speed = candidates.map((c) => (finite(c.wrist) ? c.wrist : 0));
+  const middle = speed.length ? [...speed].sort((a, b) => a - b)[Math.floor(speed.length / 2)] : 0;
+  const fast = flags.filter((f, k) => speed[k] >= middle);
+  return fast.length ? fast.filter((f) => f).length / fast.length : 0;
 }
 
 // pipeline.real_strokes: the candidates ({ features, wrist, cls, inputs,
@@ -962,7 +989,8 @@ export function realStrokes(candidates, cfg, minMs) {
 // pipeline.analyze. options.orientation fixes the orientation and
 // options.view the camera angle (live analysis takes both from a longer
 // stretch than the window it analyses; undefined = estimate here).
-// options.impacts: the soundtrack's impact sounds ([{ t, db }], sound.js).
+// options.impacts: the soundtrack's impact sounds ([{ t, db }], sound.js);
+// options.balls: the ball frames ([{ t, blobs }], ball.js).
 export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const view = options.view !== undefined ? options.view
     : cfg.view_correction !== 'off' ? estimateView(seq) : null;
@@ -984,12 +1012,13 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
     }
   }
   const heard = bySound(candidates, options.impacts, cfg);
+  const seen = byBall(heard.candidates, options.balls, shown, cfg);
   // The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
   // estimated from the 2D pose and reads low, so only the comparison applies.
   const minMs = clean.world ? cfg.min_wrist_ms : 0;
   const shots = [];
   let previous = null;
-  for (const { features, wrist, cls, inputs: x } of realStrokes(heard.candidates, cfg, minMs)) {
+  for (const { features, wrist, cls, inputs: x } of realStrokes(seen.candidates, cfg, minMs)) {
     let stroke = cls.stroke;
     if (stroke === 'overhead' && isServe(features.contact_time_s, previous, cfg)) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
@@ -1005,7 +1034,7 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
     previous = shot;
   }
   rateByMotion(shots);
-  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected, sound: heard.check };
+  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected, sound: heard.check, ball: seen.check };
 }
 
 // ---------------------------------------------------------------- resampling

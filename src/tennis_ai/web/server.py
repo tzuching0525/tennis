@@ -140,6 +140,7 @@ def build_result(
         "label_options": label_options(),
         "settings": {"hand": cfg.handedness, "view": cfg.camera_view},
         "sound": result.sound,
+        "ball": result.ball,
     }
     if truth is not None:
         out["truth"] = [
@@ -302,7 +303,7 @@ class App:
 
         try:
             seq = self.extractor(video, model=model, on_progress=progress)
-            samples = sound.load_sound(video)
+            samples = sound.load_sound(video) if cfg.use_sound else None
             impacts = sound.impacts(samples) if samples is not None else None
             result = {**build_result(seq, cfg, job.name, impacts=impacts), "job_id": job.id}
             if self.runs_dir is not None:

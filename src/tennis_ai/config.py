@@ -70,8 +70,9 @@ class AnalysisConfig:
     # detections; in real play it dropped another 0.6% of strokes.
     serve_preparation_s: float = 2.0
     # Keep only swings that come with the sound of the ball on the strings, when
-    # the video has a soundtrack where some swing does (sound.py).
-    use_sound: bool = True
+    # the video has a soundtrack where some swing does (sound.py). Off by
+    # default: bouncing the ball on the strings before a serve sounds the same.
+    use_sound: bool = False
     # The sound is trusted when at least this share of the faster half of the
     # swings comes with an impact sound.
     sound_min_heard: float = 0.7
@@ -79,6 +80,13 @@ class AnalysisConfig:
     # much quieter is the ball bounced before a serve, not a stroke.
     serve_bounce_s: float = 5.0
     bounce_quieter_db: float = 8.0
+    # Swings that do not send the ball away are not strokes, when the ball is
+    # found in the video (ball.py) ...
+    use_ball: bool = True
+    # ... and seen leaving the racket in at least this share of the faster
+    # half of the swings (on 80 SwingVision clips: used in 11, where it
+    # dropped 28 swings that hit nothing and 3 real strokes).
+    ball_min_seen: float = 0.5
     reversal_speed_ratio: float = 0.2  # swing starts/ends where speed < ratio * peak
     max_backswing_s: float = 0.8
     max_followthrough_s: float = 0.8

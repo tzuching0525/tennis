@@ -23,12 +23,18 @@ import numpy as np
 import pytest
 from browser_page import page_result
 
-from tennis_ai import sound, video
+from tennis_ai import ball, sound, video
 from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import analyze
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.scoring import Match, MatchFormat
-from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally, make_soundtrack
+from tennis_ai.synthetic import (
+    DEMO_RALLY,
+    SwingSpec,
+    make_ball_frames,
+    make_rally,
+    make_soundtrack,
+)
 from tennis_ai.view import turn
 
 PHONE_DIR = Path(__file__).resolve().parents[1] / "phone"
@@ -67,9 +73,10 @@ def fixture_case(
     seq: PoseSequence,
     cfg: AnalysisConfig,
     impacts: list[sound.Impact] | None = None,
+    balls: list[ball.BallFrame] | None = None,
 ) -> dict:
-    """One pose sequence (and impact sounds) with what the Python pipeline makes of it."""
-    result = analyze(seq, cfg, impacts)
+    """One pose sequence (impact sounds, ball frames) with what the Python pipeline makes of it."""
+    result = analyze(seq, cfg, impacts, balls)
     joints = {
         joint: {"x": seq.keypoints[:, i, 0].tolist(), "y": seq.keypoints[:, i, 1].tolist()}
         for joint, i in LANDMARKS.items()
@@ -106,12 +113,17 @@ def fixture_case(
             "joints": joints,
             "world": world,
             "impacts": None if impacts is None else [asdict(i) for i in impacts],
+            "balls": None
+            if balls is None
+            else [{"t": f.t, "blobs": [asdict(b) for b in f.blobs]} for f in balls],
             "config": {
                 "handedness": cfg.handedness,
                 "camera_view": cfg.camera_view,
                 "view_correction": cfg.view_correction,
                 "classifier": cfg.classifier,
                 "use_sound": cfg.use_sound,
+                "use_ball": cfg.use_ball,
+                "ball_min_seen": cfg.ball_min_seen,
             },
             "expected": {
                 "orientation": {
@@ -123,6 +135,7 @@ def fixture_case(
                 else {"yaw_deg": view.yaw_deg, "elev_deg": view.elev_deg},
                 "view_corrected": result.view_corrected,
                 "sound": result.sound,
+                "ball": result.ball,
                 "shots": shots,
             },
         }
@@ -137,6 +150,8 @@ def run_parity(
     scoring: list[dict] | None = None,
     sounds: list[dict] | None = None,
     files: list[dict] | None = None,
+    boxes: list[dict] | None = None,
+    blobs: list[dict] | None = None,
 ) -> dict:
     """Run phone/tests/parity.html on the cases; returns its report.
 
@@ -149,6 +164,8 @@ def run_parity(
         "scoring": scoring or [],
         "sounds": sounds or [],
         "files": files or [],
+        "boxes": boxes or [],
+        "blobs": blobs or [],
     }
     fixtures.write_text(json.dumps(data), encoding="utf-8")
 
@@ -238,16 +255,43 @@ def _synthetic_cases() -> list[dict]:
     contacts = [s.time_s for s in shots]
     slowest = sorted(range(len(shots)), key=lambda k: shots[k].swing_speed_ms)[:2]
     heard = [sound.Impact(t + 0.12, -15.0 - k) for k, t in enumerate(contacts) if k not in slowest]
-    cases.append(fixture_case("sound-confirms", seq, AnalysisConfig(), heard))
-    cases.append(fixture_case("sound-partly", seq, AnalysisConfig(), heard[::3]))
+    on = AnalysisConfig(use_sound=True)
+    cases.append(fixture_case("sound-confirms", seq, on, heard))
+    cases.append(fixture_case("sound-partly", seq, on, heard[::3]))
     stray = [sound.Impact(c + 1.5, -15.0) for c in contacts]
-    cases.append(fixture_case("sound-unrelated", seq, AnalysisConfig(), stray))
-    cases.append(fixture_case("sound-off", seq, AnalysisConfig(use_sound=False), heard))
+    cases.append(fixture_case("sound-unrelated", seq, on, stray))
+    cases.append(fixture_case("sound-off", seq, AnalysisConfig(), heard))
+    # The ball seen leaving the racket: the same swings, by the ball instead.
+    hit = [t for k, t in enumerate(contacts) if k not in slowest]
+    still = [(80.0, 60.0), (1200.0, 650.0)]
+    cases.append(
+        fixture_case(
+            "ball-confirms", seq, AnalysisConfig(), balls=make_ball_frames(seq, hit, still=still)
+        )
+    )
+    cases.append(
+        fixture_case("ball-partly", seq, AnalysisConfig(), balls=make_ball_frames(seq, hit[::4]))
+    )
+    cases.append(
+        fixture_case(
+            "ball-still", seq, AnalysisConfig(), balls=make_ball_frames(seq, [], still=still)
+        )
+    )
+    cases.append(
+        fixture_case(
+            "ball-off", seq, AnalysisConfig(use_ball=False), balls=make_ball_frames(seq, hit)
+        )
+    )
     bounces = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
     seq = with_world(make_rally(bounces, interval_s=3.0, seed=4)[0], 0)
     contacts = [s.time_s for s in analyze(seq, AnalysisConfig()).shots]
     practice = [sound.Impact(t + 0.05, -20.0 if k % 2 else -33.0) for k, t in enumerate(contacts)]
-    cases.append(fixture_case("serve-practice-sound", seq, AnalysisConfig(), practice))
+    cases.append(fixture_case("serve-practice-sound", seq, on, practice))
+    served = make_ball_frames(seq, contacts[1::2])
+    cases.append(fixture_case("serve-practice-ball", seq, AnalysisConfig(), balls=served))
+    seq, _ = make_rally(DEMO_RALLY, seed=2)
+    turned = _turned_balls(seq, hit)
+    cases.append(fixture_case("ball-turned", seq, AnalysisConfig(), balls=turned))
     # A slower swing shortly before an overhead one is a serve's preparation.
     specs = [
         SwingSpec("groundstroke", "forehand", "slice"),
@@ -265,6 +309,28 @@ def _synthetic_cases() -> list[dict]:
             )
         )
     return cases
+
+
+def _turned_balls(seq: PoseSequence, hits: list[float], fps: float = 30.0) -> list[ball.BallFrame]:
+    """The ball coming to the racket and seen once more after each contact in
+    hits, well off its path (a hard hit, blurred and then gone)."""
+    out = []
+    for k in range(int(seq.duration_s * fps)):
+        t = k / fps
+        blobs = []
+        for c in hits:
+            kc = math.floor(c * fps + 1e-9)  # the last ball frame before the hit
+            f = min(round(c * seq.fps), seq.num_frames - 1)
+            kp = seq.keypoints[f]
+            torso = ball._hip_and_torso(kp)[2]
+            wx, wy = kp[LANDMARKS["right_wrist"]]
+            if kc - 9 <= k <= kc:  # coming in from the side at 15 torso lengths a second
+                blobs.append(ball.Blob(wx + 15 * torso * (t - c), wy - torso, 0.12, 1.0))
+            elif k == kc + 1:
+                x = wx + 15 * torso * (kc / fps - c) + 0.5 * torso
+                blobs.append(ball.Blob(x, wy - 3 * torso, 0.14, 1.6))
+        out.append(ball.BallFrame(t, tuple(sorted(blobs, key=lambda b: (b.y, b.x)))))
+    return out
 
 
 def with_world(seq: PoseSequence, yaw_deg: float) -> PoseSequence:
@@ -301,6 +367,119 @@ def _crop_cases() -> list[dict]:
             }
         )
     return _clean(out)
+
+
+def _box_json(box: ball.Box | None) -> dict | None:
+    if box is None:
+        return None
+    w, h = box.size
+    return {
+        "x0": box.x0,
+        "y0": box.y0,
+        "width": box.width,
+        "height": box.height,
+        "scale": box.scale,
+        "hipX": box.hip_x,
+        "hipY": box.hip_y,
+        "torso": box.torso,
+        "w": w,
+        "h": h,
+    }
+
+
+def _ball_box_cases() -> list[dict]:
+    """Poses here and there in the frame, moved a little or a lot: the ball region."""
+    rng = np.random.default_rng(17)
+    seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], seed=1)
+    base = seq.keypoints[0] - seq.keypoints[0][[23, 24]].mean(axis=0)
+    base /= ball._hip_and_torso(seq.keypoints[0])[2]
+    out = []
+    for _ in range(40):
+        w, h = int(rng.choice([640, 1280, 1920])), int(rng.choice([360, 720, 1080]))
+        kp = base * rng.uniform(5, 150) + rng.uniform([0, 0], [w, h])
+        current = ball.ball_box(kp, w, h)
+        moved = kp * rng.uniform(0.75, 1.3) + rng.uniform(-1, 1, 2) * rng.uniform(0, 100)
+        if rng.random() < 0.1:
+            moved[rng.integers(0, 33)] = np.nan
+        out.append(
+            {
+                "width": w,
+                "height": h,
+                "points": kp.ravel().tolist(),
+                "moved": moved.ravel().tolist(),
+                "box": _box_json(current),
+                "box_moved": _box_json(ball.ball_box(moved, w, h, current)),
+            }
+        )
+    return _clean(out)
+
+
+def _blob_cases() -> list[dict]:
+    """Scaled regions around a player with the ball blobs ball.py finds in them."""
+    rng = np.random.default_rng(19)
+    return _clean([_blob_case(torso_px, seed, rng) for torso_px, seed in ((24.0, 1), (70.0, 2))])
+
+
+def _blob_case(torso_px: float, seed: int, rng: np.random.Generator) -> dict:
+    """The region around a player, with a ball, a blurred ball, and yellow
+    things that are not the ball (on the body, too big, too small, too long)."""
+    import base64
+
+    swing = SwingSpec("groundstroke", "forehand", "topspin")
+    seq, _ = make_rally([swing], torso_px=torso_px, seed=seed)
+    kp = seq.keypoints[0].copy()
+    box = ball.ball_box(kp, seq.width, seq.height)
+    w, h = box.size
+    L = ball._hip_and_torso(kp)[2] * box.scale  # torso in region pixels
+
+    def at(joint: str) -> tuple[float, float]:
+        x, y = kp[LANDMARKS[joint]]
+        return (x - box.x0) * box.scale - 0.5, (y - box.y0) * box.scale - 0.5
+
+    lx, ly = at("left_hip")
+    rx, ry = at("right_hip")
+    hx, hy = (lx + rx) / 2, (ly + ry) / 2
+
+    def scene() -> np.ndarray:
+        img = np.empty((h, w, 3), np.int32)
+        img[: h // 2] = (40, 60, 30)  # trees
+        img[h // 2 :] = (60, 90, 150)  # court
+        img[round(hy - 3.5 * L) : round(hy - 2.5 * L), : round(hx - 2 * L)] = (40, 60, 90)
+        return np.clip(img + rng.integers(-12, 13, (h, w, 3)), 0, 255)
+
+    def disc(img, x, y, r, colour=(215, 235, 90), mix=1.0, stretch=1.0):
+        yy, xx = np.ogrid[:h, :w]
+        inside = ((xx - x) / stretch) ** 2 + (yy - y) ** 2 <= r * r
+        img[inside] = (mix * np.array(colour) + (1 - mix) * img[inside]).astype(np.int32)
+
+    before, now, after = scene(), scene(), scene()
+    disc(now, hx + 3 * L, hy - 3 * L, 0.07 * L)  # the ball
+    disc(now, hx - 3 * L, hy - 3 * L, 0.09 * L, mix=0.5)  # blurred, over the fence
+    disc(now, lx, ly, 0.07 * L)  # a logo on the shorts
+    disc(now, hx - 3 * L, hy - 1 * L, 0.6 * L)  # too big
+    disc(now, hx + 3 * L, hy - 1 * L, 0.025 * L)  # too small
+    disc(now, hx - 3 * L, hy + 1.5 * L, 0.06 * L, stretch=7)  # a streak too long
+    disc(now, hx + 3 * L, hy + 1.5 * L, 0.08 * L, stretch=3)  # a streak
+    for img in (before, now, after):
+        disc(img, hx + 3 * L, hy - 4.5 * L, 0.1 * L)  # a yellow sign, always there
+    if seed == 2:
+        kp[LANDMARKS["nose"]] = np.nan  # a missing joint
+    before, now, after = (x.astype(np.uint8) for x in (before, now, after))
+
+    def b64(img: np.ndarray) -> str:
+        return base64.b64encode(img.tobytes()).decode()
+
+    return {
+        "points": kp.ravel().tolist(),
+        "box": _box_json(box),
+        "width": w,
+        "height": h,
+        "now": b64(now),
+        "before": b64(before),
+        "after": b64(after),
+        "blobs": [asdict(b) for b in ball.find_blobs(now, box, kp)],
+        "blobs_moved": [asdict(b) for b in ball.find_blobs(now, box, kp, before, after)],
+    }
 
 
 def _sound_cases() -> list[dict]:
@@ -403,8 +582,17 @@ def test_phone_matches_python(tmp_path):
     cases = _synthetic_cases()
     sounds = _sound_cases()
     files = _sound_files(tmp_path)
+    blobs = _blob_cases()
     report = run_parity(
-        cases, find_browser(), tmp_path, _crop_cases(), _scoring_cases(), sounds, files
+        cases,
+        find_browser(),
+        tmp_path,
+        _crop_cases(),
+        _scoring_cases(),
+        sounds,
+        files,
+        _ball_box_cases(),
+        blobs,
     )
     assert "error" not in report, report.get("error")
     assert report["cases"] == len(cases)
@@ -415,6 +603,20 @@ def test_phone_matches_python(tmp_path):
     assert report["sounds"] == len(sounds) and report["soundFailures"] == []
     assert report["files"] == len(files) and report["fileFailures"] == []
     assert [len(f["impacts"] or []) for f in files] in ([], [3, 3, 3, 0])
+    assert report["boxes"] == 40 and report["boxFailures"] == []
+    assert report["blobs"] == len(blobs) and report["blobFailures"] == []
+    # The regions hold the ball, and the blurred one is found only by how it changed.
+    assert [len(b["blobs"]) for b in blobs] == [3, 3]
+    assert [len(b["blobs_moved"]) for b in blobs] == [4, 4]
+    # The ball cases drop the swings that sent no ball away; too few balls, or
+    # only still ones, are ignored.
+    seen = {c["name"]: c["expected"]["ball"] for c in cases if c["balls"] is not None}
+    for name in ("ball-confirms", "ball-turned"):
+        assert seen[name]["used"] and seen[name]["dropped"] == 2, name
+    assert not seen["ball-partly"]["used"] and not seen["ball-still"]["used"]
+    assert seen["ball-still"]["confirmed"] == 0 and seen["ball-off"] is None
+    practice = next(c for c in cases if c["name"] == "serve-practice-ball")
+    assert [s["stroke"] for s in practice["expected"]["shots"]] == ["serve"] * 3
     # The sound cases confirm some swings, ignore unrelated sounds, and drop
     # the quiet bounces before serves.
     checks = {c["name"]: c["expected"]["sound"] for c in cases if c["impacts"] is not None}
@@ -432,6 +634,7 @@ def test_phone_matches_python(tmp_path):
         "3d-yaw-70-on-learned": True,
         "3d-yaw55-auto-rules": True,
         "serve-practice-sound": False,
+        "serve-practice-ball": False,
         "serve-preparation-learned": False,
         "serve-preparation-rules": False,
     }
