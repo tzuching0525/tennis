@@ -83,6 +83,11 @@ function compare(c, result) {
     for (const k of ['confidence', 'swing_speed_ms', 'ball_speed_kmh']) {
       if (!close(s[k], e[k])) problems.push(`shot ${i} ${k} ${s[k]} != ${e[k]}`);
     }
+    const inputs = s.model_inputs || [];
+    const wantInputs = e.model_inputs || [];
+    if (inputs.length !== wantInputs.length || inputs.some((v, k) => !close(v, wantInputs[k]))) {
+      problems.push(`shot ${i} model_inputs ${JSON.stringify(inputs)} != ${JSON.stringify(wantInputs)}`);
+    }
     const score = s.rating ? s.rating.score : null;
     if (!close(score, e.score)) problems.push(`shot ${i} score ${score} != ${e.score}`);
     for (const k of FEATURES) {

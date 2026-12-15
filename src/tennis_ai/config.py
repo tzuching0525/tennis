@@ -18,6 +18,7 @@ from typing import Literal
 Handedness = Literal["right", "left", "auto"]
 CameraView = Literal["auto", "behind", "front"]
 ViewCorrection = Literal["auto", "on", "off"]
+Classifier = Literal["learned", "rules"]
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,18 @@ class AnalysisConfig:
     recovery_window_s: float = 1.0
     preparation_speed_ratio: float = 1.25
     min_swing_path: float = 0.35  # shorter wrist paths are pose jitter, not swings
+    # Real strokes, even soft ones, move the hitting wrist faster than this
+    # (3D, m/s); bouncing the ball, walking or picking balls up do not. It dropped
+    # no labelled stroke, in THETIS (soft volleys reach about 1.8) or real play.
+    min_wrist_ms: float = 1.5
+    # A swing with a much faster one (3D wrist speed) this close is its
+    # preparation or recovery. In real play it dropped 0.6% of strokes.
+    wrist_dominance_window_s: float = 1.0
+    wrist_dominance_ratio: float = 1.5
+    # A slower swing this soon before an overhead one (not itself overhead) is the
+    # serve's toss or take-back. On THETIS serves it removed 45% of the extra
+    # detections; in real play it dropped another 0.6% of strokes.
+    serve_preparation_s: float = 2.0
     reversal_speed_ratio: float = 0.2  # swing starts/ends where speed < ratio * peak
     max_backswing_s: float = 0.8
     max_followthrough_s: float = 0.8
@@ -63,6 +76,9 @@ class AnalysisConfig:
     overhead_lookback_s: float = 0.25  # peak speed can come just after a high contact
 
     # --- Classification -----------------------------------------------------
+    # "learned": models trained on labelled real play (learned.py; also gives the
+    # ball speed); "rules": the hand-set thresholds below, fitted on THETIS.
+    classifier: Classifier = "learned"
     # Highest wrist point from just before to just after peak speed.
     overhead_min_height: float = 0.95
     # Forehand if side score >= this. Slightly negative: forehand slices and

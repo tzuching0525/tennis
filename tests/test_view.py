@@ -13,7 +13,7 @@ from tennis_ai.pipeline import analyze
 from tennis_ai.pose import LANDMARKS, NUM_LANDMARKS, PoseSequence, clean_pose
 from tennis_ai.swing import Orientation
 from tennis_ai.swing_speed import MAX_WRIST_MS, ball_speed_kmh, wrist_speed_ms
-from tennis_ai.synthetic import DEMO_RALLY, make_rally
+from tennis_ai.synthetic import DEMO_RALLY, make_rally, rules_config
 from tennis_ai.view import View, estimate_view, level, standard_view, turn
 
 
@@ -60,11 +60,11 @@ def test_estimate_view_finds_the_camera_angle(yaw, elev):
 @pytest.mark.parametrize(("yaw", "elev"), [(45, 0), (-70, 0), (90, 30), (30, 40)])
 def test_strokes_seen_from_the_side_or_above_match_the_square_view(yaw, elev):
     seq, _ = make_rally(DEMO_RALLY, seed=2)
-    square = analyze(seq, AnalysisConfig(handedness="auto"))
+    square = analyze(seq, rules_config(handedness="auto"))
     world = filmed_from(made_up_world(seq), yaw, elev)
     off = PoseSequence(project(world, seq), seq.fps, seq.width, seq.height, world=world)
 
-    corrected = analyze(off, AnalysisConfig(handedness="auto"))
+    corrected = analyze(off, rules_config(handedness="auto"))
     assert corrected.view_corrected
     labels = [(s.stroke, s.side, s.spin) for s in square.shots]
     assert [(s.stroke, s.side, s.spin) for s in corrected.shots] == labels
@@ -73,7 +73,7 @@ def test_strokes_seen_from_the_side_or_above_match_the_square_view(yaw, elev):
 
     # Without the correction, this view gets some of them wrong.
     if yaw in (90, -70):
-        plain = analyze(off, AnalysisConfig(handedness="auto", view_correction="off"))
+        plain = analyze(off, rules_config(handedness="auto", view_correction="off"))
         assert [(s.stroke, s.side, s.spin) for s in plain.shots] != labels
 
 
@@ -82,7 +82,7 @@ def test_no_correction_square_on_or_without_3d():
     assert not analyze(seq).view_corrected
     assert analyze(seq).view is None
     square = PoseSequence(seq.keypoints, seq.fps, seq.width, seq.height, world=made_up_world(seq))
-    result = analyze(square, AnalysisConfig(handedness="auto"))
+    result = analyze(square, rules_config(handedness="auto"))
     assert result.view is not None and not result.view_corrected
     # standard_view without 3D leaves the pose alone.
     assert standard_view(seq, View(60, 10)) is seq

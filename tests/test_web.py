@@ -8,9 +8,8 @@ import urllib.request
 import pytest
 
 from tennis_ai.classify import explain_swing
-from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import analyze
-from tennis_ai.synthetic import DEMO_RALLY, make_rally
+from tennis_ai.synthetic import DEMO_RALLY, make_rally, rules_config
 from tennis_ai.web.server import App, label_options, make_server
 
 
@@ -115,12 +114,14 @@ def test_upload_runs_a_job_and_saves_the_pose(server, tmp_path, monkeypatch):
     assert job["status"] == "done", job["error"]
     result = job["result"]
     assert result["source"] == "我的影片.mp4"
+    # Uploads go to the learned models, which call flat drives topspin.
     assert [s["key"] for s in result["shots"]] == [
         "serve||",
         "groundstroke|forehand|topspin",
         "groundstroke|backhand|topspin",
-        "groundstroke|forehand|flat",
+        "groundstroke|forehand|topspin",
     ]
+    assert all(s["reasons"][-1].startswith("球速") for s in result["shots"])
     assert result["job_id"] == job["id"] and result["forehand_side"] == "right"
 
     # Swapping the racket arm re-analyses the kept pose: forehands become backhands.
@@ -173,7 +174,7 @@ def test_label_options_cover_every_class():
 
 def test_explanations_follow_the_classification():
     seq, _ = make_rally(DEMO_RALLY)
-    cfg = AnalysisConfig()
+    cfg = rules_config()
     result = analyze(seq, cfg)
     words = {"slice": "切削", "topspin": "上旋", "flat": "平擊", "lob": "高吊球", "volley": "截擊"}
     for shot in result.shots:

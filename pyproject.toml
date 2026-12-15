@@ -31,6 +31,7 @@ tennis-ai = "tennis_ai.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"tennis_ai" = ["learned_model.json"]
 "tennis_ai.web" = ["static/*"]
 
 [tool.pytest.ini_options]

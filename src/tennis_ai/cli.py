@@ -77,7 +77,7 @@ def _maybe_evaluate(labels: str | None, shots: list[Shot]) -> None:
 # ------------------------------------------------------------------ commands
 def cmd_demo(args: argparse.Namespace) -> None:
     from .evaluation import TruthShot, evaluate
-    from .synthetic import DEMO_RALLY, make_rally
+    from .synthetic import DEMO_RALLY, make_rally, rules_config
 
     seq, times = make_rally(
         DEMO_RALLY,
@@ -94,7 +94,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
     if args.save_pose:
         seq.save(args.save_pose)
     # Analyse as a real video would be: hand given, camera position detected.
-    cfg = AnalysisConfig(handedness=args.hand, camera_view="auto")
+    cfg = rules_config(handedness=args.hand, camera_view="auto")
     shots = analyze_pose(seq, cfg)
     print_shots(shots)
     truth = [TruthShot(t, *spec.truth) for t, spec in zip(times, DEMO_RALLY, strict=True)]

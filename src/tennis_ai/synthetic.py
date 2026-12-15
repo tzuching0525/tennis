@@ -3,7 +3,9 @@
 Each stroke is a set of wrist keyframes in the body frame (x towards the
 forehand side, y up, unit = torso length, t relative to contact). They are a
 simplified sketch of real swing paths, so they show that the pipeline works
-end to end, not that its thresholds suit real players.
+end to end, not that its thresholds suit real players. They are drawn to match
+the hand-set rules, not the models learned from real players: analyse them with
+``rules_config``.
 """
 
 from __future__ import annotations
@@ -13,9 +15,16 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
+from .config import AnalysisConfig
 from .pose import LANDMARKS, NUM_LANDMARKS, PoseSequence
 
 Keyframes = list[tuple[float, float, float]]  # (t, x, y)
+
+
+def rules_config(**settings) -> AnalysisConfig:
+    """Settings for analysing synthetic swings: classified by the hand-set rules."""
+    return AnalysisConfig(classifier="rules", **settings)
+
 
 READY = (0.3, -0.2)
 OTHER_READY = (-0.15, -0.15)

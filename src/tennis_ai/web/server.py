@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from .. import learned
 from ..classify import SIDES, SPINS, explain_swing, shot_label
 from ..config import AnalysisConfig
 from ..evaluation import TruthShot, evaluate
@@ -113,7 +114,11 @@ def build_result(
         d["key"] = label_key(shot.stroke, shot.side, shot.spin)
         arm = orient.racket_arm if shot.features.hitting_wrist == "dominant" else other_arm
         d["wrist_joint"] = JOINTS.index(LANDMARKS[f"{arm}_wrist"])
-        d["reasons"] = explain_swing(shot.features, cfg)
+        d["reasons"] = (
+            learned.explain(shot.model_inputs, cfg)
+            if shot.model_inputs is not None
+            else explain_swing(shot.features, cfg)
+        )
         shots.append(d)
     out = {
         "source": source,
@@ -144,12 +149,12 @@ def build_result(
 
 
 def demo_result(hand: str = "right", view: str = "behind", seed: int = 0) -> dict:
-    """The synthetic demo rally, analysed like a real video."""
-    from ..synthetic import DEMO_RALLY, make_rally
+    """The synthetic demo rally, analysed like a real video (by the rules it is drawn for)."""
+    from ..synthetic import DEMO_RALLY, make_rally, rules_config
 
     seq, times = make_rally(DEMO_RALLY, handedness=hand, camera_view=view, seed=seed)
     truth = [TruthShot(t, *spec.truth) for t, spec in zip(times, DEMO_RALLY, strict=True)]
-    cfg = AnalysisConfig(handedness=hand, camera_view="auto")
+    cfg = rules_config(handedness=hand, camera_view="auto")
     return {**build_result(seq, cfg, "示範：合成骨架", truth), "demo": True}
 
 

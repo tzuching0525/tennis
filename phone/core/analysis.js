@@ -1,5 +1,5 @@
 // Stroke analysis from a pose sequence: a port of the Python package
-// (src/tennis_ai: pose.clean_pose, swing.*, classify.*, pipeline.analyze).
+// (src/tennis_ai: pose.clean_pose, swing.*, classify.*, learned.*, pipeline.analyze).
 // Keep the two in step: tests/test_phone.py runs both on the same poses and
 // compares the shots.
 //
@@ -8,6 +8,8 @@
 // pixels (y down), NaN where the player was not found. world is null or maps
 // the same names to { x, y, z }: MediaPipe's 3D estimate in metres, hips at
 // the origin, axes as the camera's (x right, y down, z away from the camera).
+
+import { MODEL } from './learned-model.js';
 
 export const LANDMARKS = {
   nose: 0,
@@ -49,11 +51,16 @@ export const DEFAULT_CONFIG = Object.freeze({
   recovery_window_s: 1.0,
   preparation_speed_ratio: 1.25,
   min_swing_path: 0.35,
+  min_wrist_ms: 1.5,
+  wrist_dominance_window_s: 1.0,
+  wrist_dominance_ratio: 1.5,
+  serve_preparation_s: 2.0,
   reversal_speed_ratio: 0.2,
   max_backswing_s: 0.8,
   max_followthrough_s: 0.8,
   contact_window_s: 0.1,
   overhead_lookback_s: 0.25,
+  classifier: 'learned', // 'learned' | 'rules'
   overhead_min_height: 0.95,
   side_threshold: -0.3,
   volley_max_path: 1.5,
@@ -345,21 +352,26 @@ export const BALL_PER_WRIST = Object.freeze({ groundstroke: 3.3, serve: 4.9, ove
 export const TORSO_M = 0.49;
 export const MAX_WRIST_MS = 14.0;
 
+// Peak 3D speed (m/s) of a landmark within k frames of frame c (NaN if unknown).
+function worldPeakSpeed(pose, name, c, k) {
+  const p = pose.world[name];
+  const near = [];
+  for (let i = Math.max(0, c - k); i <= Math.min(pose.n - 1, c + k); i++) {
+    const lo = i === 0 ? 0 : i - 1;
+    const hi = i === pose.n - 1 ? pose.n - 1 : i + 1;
+    const d = hi - lo;
+    near.push(Math.hypot((p.x[hi] - p.x[lo]) / d, (p.y[hi] - p.y[lo]) / d, (p.z[hi] - p.z[lo]) / d) * pose.fps);
+  }
+  const peak = nanMax(near);
+  return finite(peak) ? peak : NaN;
+}
+
 export function wristSpeedMs(pose, orientation, features, cfg = DEFAULT_CONFIG) {
   let arm = orientation.racket_arm;
   if (features.hitting_wrist === 'other') arm = arm === 'right' ? 'left' : 'right';
   if (pose.world && pose.n > 1) {
-    const p = pose.world[`${arm}_wrist`];
     const k = Math.max(1, pyRound(cfg.contact_window_s * pose.fps));
-    const c = features.contact_frame;
-    const near = [];
-    for (let i = Math.max(0, c - k); i <= Math.min(pose.n - 1, c + k); i++) {
-      const lo = i === 0 ? 0 : i - 1;
-      const hi = i === pose.n - 1 ? pose.n - 1 : i + 1;
-      const d = hi - lo;
-      near.push(Math.hypot((p.x[hi] - p.x[lo]) / d, (p.y[hi] - p.y[lo]) / d, (p.z[hi] - p.z[lo]) / d) * pose.fps);
-    }
-    const peak = nanMax(near);
+    const peak = worldPeakSpeed(pose, `${arm}_wrist`, features.contact_frame, k);
     if (finite(peak)) return peak;
   }
   return features.peak_speed * TORSO_M;
@@ -718,6 +730,115 @@ export function explainSwing(f, cfg = DEFAULT_CONFIG) {
   return steps;
 }
 
+// --------------------------------------------------------------- learned.py
+// Models learned on real play (see learned.py); the weights are in
+// learned-model.js, generated from learned_model.json.
+export const SWING_INPUTS = Object.freeze([
+  'peak_speed', 'duration_s', 'path_length', 'x_start', 'x_contact', 'x_end', 'y_start',
+  'y_contact', 'y_end', 'y_low_before', 'contact_height_max', 'path_angle_deg',
+  'contact_angle_deg', 'follow_angle_deg',
+]);
+export const WRIST_INPUTS = Object.freeze([
+  'wrist_ms', 'other_hand', 'racket_wrist_ms', 'other_wrist_ms', 'log_wrist_ratio', 'wrist_gap_m',
+]);
+export const LEARNED_INPUTS = Object.freeze([...SWING_INPUTS, ...WRIST_INPUTS]);
+const WRIST_CAP_MS = 14.0;
+
+// learned.wrists_at_contact. pose: after cleanPose (and the view correction).
+export function wristsAtContact(pose, orientation, features, hittingMs, cfg = DEFAULT_CONFIG) {
+  if (!pose.world || pose.n < 2) return { hitting_ms: hittingMs, racket_ms: NaN, other_ms: NaN, gap_m: NaN };
+  const arm = orientation.racket_arm;
+  const other = arm === 'right' ? 'left' : 'right';
+  const k = Math.max(1, pyRound(cfg.contact_window_s * pose.fps));
+  const c = features.contact_frame;
+  const a = pose.world[`${arm}_wrist`];
+  const b = pose.world[`${other}_wrist`];
+  return {
+    hitting_ms: hittingMs,
+    racket_ms: worldPeakSpeed(pose, `${arm}_wrist`, c, k),
+    other_ms: worldPeakSpeed(pose, `${other}_wrist`, c, k),
+    gap_m: Math.hypot(a.x[c] - b.x[c], a.y[c] - b.y[c], a.z[c] - b.z[c]),
+  };
+}
+
+// learned.inputs: in LEARNED_INPUTS order, NaN where unknown.
+export function learnedInputs(f, w) {
+  const x = SWING_INPUTS.map((name) => Number(f[name]));
+  const hitting = finite(w.hitting_ms) ? pyMin(w.hitting_ms, WRIST_CAP_MS) : NaN;
+  const ratio = finite(w.racket_ms) && finite(w.other_ms)
+    ? Math.log(Math.max(w.racket_ms, 0.1) / Math.max(w.other_ms, 0.1)) : 0;
+  x.push(hitting, f.hitting_wrist === 'other' ? 1 : 0, w.racket_ms, w.other_ms, ratio, w.gap_m);
+  return x;
+}
+
+// Standardised inputs for one model; an unknown input counts as average (0).
+function standardised(m, x) {
+  return m.use.map((i, k) => (finite(x[i]) ? (x[i] - m.mu[k]) / m.sd[k] : 0));
+}
+
+function dot(z, w) {
+  let total = 0;
+  for (let i = 0; i < z.length; i++) total += z[i] * w[i];
+  return total;
+}
+
+// Class probabilities of one classifier ('kind', 'side' or 'slice').
+export function learnedProbabilities(name, x) {
+  const m = MODEL[name];
+  const z = standardised(m, x);
+  const scores = m.W.map((col, c) => m.b[c] + dot(z, col));
+  const top = Math.max(...scores);
+  const e = scores.map((s) => Math.exp(s - top));
+  let total = 0;
+  for (const v of e) total += v;
+  const out = {};
+  m.classes.forEach((c, i) => { out[c] = e[i] / total; });
+  return out;
+}
+
+// Typical ball speed (km/h) for this swing.
+export function learnedBallSpeedKmh(x) {
+  const m = MODEL.speed;
+  const v = m.b + dot(standardised(m, x), m.w);
+  return Math.min(Math.max(v, m.min), m.max);
+}
+
+function best(p) {
+  let top = null;
+  for (const [c, v] of Object.entries(p)) if (top === null || v > p[top]) top = c;
+  return [top, p[top]];
+}
+
+// learned.classify
+export function classifyLearned(x) {
+  const [kind, pKind] = best(learnedProbabilities('kind', x));
+  if (kind === 'overhead') return { stroke: 'overhead', side: null, spin: null, confidence: pKind };
+  const [side, pSide] = best(learnedProbabilities('side', x));
+  if (kind === 'volley') return { stroke: 'volley', side, spin: null, confidence: pyMin(pKind, pSide) };
+  const pSlice = learnedProbabilities('slice', x).slice;
+  const [spin, pSpin] = pSlice >= 0.5 ? ['slice', pSlice] : ['topspin', 1 - pSlice];
+  return { stroke: 'groundstroke', side, spin, confidence: pyMin(pyMin(pKind, pSide), pSpin) };
+}
+
+// learned.explain
+export function explainLearned(x, cfg = DEFAULT_CONFIG) {
+  const pct = (p, names) => Object.entries(p).sort((a, b) => b[1] - a[1])
+    .map(([c, v]) => `${names[c]} ${(100 * v).toFixed(0)}%`).join('、');
+  const cls = classifyLearned(x);
+  const kinds = { groundstroke: '落地球', volley: '截擊', overhead: '過頭揮拍' };
+  const lines = [`擊球類型：${pct(learnedProbabilities('kind', x), kinds)}`];
+  if (cls.stroke === 'overhead') lines[0] += `（前面停頓 ${g(cfg.serve_min_gap_s)} 秒以上算發球，否則算高壓）`;
+  if (cls.side !== null) {
+    lines.push(`正反拍：${pct(learnedProbabilities('side', x), { forehand: '正拍', backhand: '反拍' })}`);
+  }
+  if (cls.stroke === 'groundstroke') {
+    lines.push(`旋轉：${pct(learnedProbabilities('slice', x), { slice: '切削', drive: '上旋／平擊' })}`
+      + '（平擊和上旋從動作分不出來，一律記上旋）');
+  }
+  lines.push('球速：從揮拍動作估計同類擊球的一般球速（平均差約 17 km/h），不是量到的球速');
+  return lines;
+}
+
 // --------------------------------------------------------------- rating
 const scale01 = (v, lo, hi) => Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100));
 
@@ -763,7 +884,27 @@ export function makeShot(index, stroke, cls, features, cfg = DEFAULT_CONFIG) {
     rating: null,
     swing_speed_ms: null, // estimated from the swing, not measured on the ball
     ball_speed_kmh: null,
+    model_inputs: null, // learned.inputs, when the learned models classified it
   };
+}
+
+// pipeline.real_strokes: the candidates ({ features, wrist, cls, inputs }, in
+// time order) that are strokes. Dropped: swings slower than minMs (m/s); those
+// next to a much faster one (its preparation or recovery); and slower ones
+// shortly before an overhead swing (a serve's toss and take-back).
+export function realStrokes(candidates, cfg, minMs) {
+  const speed = candidates.map((c) => (finite(c.wrist) ? pyMin(c.wrist, MAX_WRIST_MS) : 0));
+  const times = candidates.map((c) => c.features.contact_time_s);
+  const outdone = (i, j) => {
+    const dt = times[j] - times[i];
+    if (Math.abs(dt) <= cfg.wrist_dominance_window_s && speed[j] >= cfg.wrist_dominance_ratio * speed[i]) {
+      return true;
+    }
+    return candidates[j].cls.stroke === 'overhead' && candidates[i].cls.stroke !== 'overhead'
+      && dt > 0 && dt <= cfg.serve_preparation_s && speed[j] >= speed[i];
+  };
+  return candidates.filter((c, i) => speed[i] >= minMs
+    && !candidates.some((_, j) => j !== i && outdone(i, j)));
 }
 
 // pipeline.analyze. options.orientation fixes the orientation and
@@ -777,20 +918,38 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const shown = cleanPose(seq, cfg);
   const clean = corrected ? cleanPose(standardView(seq, view), cfg) : shown;
   const motion = computeBodyMotion(clean, cfg, options.orientation || null);
-  const shots = [];
-  let previousTime = null;
+  const candidates = [];
   for (const contact of detectSwings(motion, cfg)) {
     const features = extractFeatures(motion, contact, cfg);
     if (features.path_length < cfg.min_swing_path) continue;
-    const cls = classifySwing(features, cfg);
+    const wrist = wristSpeedMs(clean, motion.orientation, features, cfg);
+    if (cfg.classifier === 'learned') {
+      const inputs = learnedInputs(features, wristsAtContact(clean, motion.orientation, features, wrist, cfg));
+      candidates.push({ features, wrist, cls: classifyLearned(inputs), inputs });
+    } else {
+      candidates.push({ features, wrist, cls: classifySwing(features, cfg), inputs: null });
+    }
+  }
+  // The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
+  // estimated from the 2D pose and reads low, so only the comparison applies.
+  const minMs = clean.world ? cfg.min_wrist_ms : 0;
+  const shots = [];
+  let previousTime = null;
+  for (const { features, wrist, cls, inputs: x } of realStrokes(candidates, cfg, minMs)) {
     let stroke = cls.stroke;
     if (stroke === 'overhead'
       && (previousTime === null || features.contact_time_s - previousTime >= cfg.serve_min_gap_s)) {
       stroke = 'serve';
     }
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
-    shot.swing_speed_ms = wristSpeedMs(clean, motion.orientation, features, cfg);
-    shot.ball_speed_kmh = ballSpeedKmh(stroke, shot.swing_speed_ms);
+    shot.swing_speed_ms = wrist;
+    if (x) {
+      shot.ball_speed_kmh = learnedBallSpeedKmh(x);
+      shot.model_inputs = x;
+      shot.reasons = explainLearned(x, cfg);
+    } else {
+      shot.ball_speed_kmh = ballSpeedKmh(stroke, wrist);
+    }
     shots.push(shot);
     previousTime = features.contact_time_s;
   }

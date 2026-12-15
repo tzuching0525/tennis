@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import learned
 from .classify import StrokeClass, classify_swing, shot_label
 from .config import AnalysisConfig
 from .pose import PoseSequence, clean_pose
@@ -17,7 +19,7 @@ from .swing import (
     detect_swings,
     extract_features,
 )
-from .swing_speed import ball_speed_kmh, wrist_speed_ms
+from .swing_speed import MAX_WRIST_MS, ball_speed_kmh, wrist_speed_ms
 from .view import View, estimate_view, needs_correction, standard_view
 
 
@@ -31,9 +33,11 @@ class Shot:
     features: SwingFeatures
     rating: ShotRating | None = None
     extras: dict = field(default_factory=dict)
-    # Estimated from the swing (swing_speed.py), not measured on the ball.
+    # Estimated from the swing (learned.py, or swing_speed.py with the rules),
+    # not measured on the ball.
     swing_speed_ms: float | None = None
     ball_speed_kmh: float | None = None
+    model_inputs: list[float] | None = None  # what the learned models saw
 
     @property
     def time_s(self) -> float:
@@ -70,6 +74,16 @@ def _round(x: float | None, digits: int) -> float | None:
 
 
 @dataclass
+class Candidate:
+    """A detected swing, classified, before deciding whether it is a stroke."""
+
+    features: SwingFeatures
+    wrist_ms: float  # hitting-wrist speed (swing_speed.wrist_speed_ms)
+    cls: StrokeClass
+    inputs: list[float] | None  # learned.inputs, with the learned classifier
+
+
+@dataclass
 class Analysis:
     shots: list[Shot]
     orientation: Orientation
@@ -97,13 +111,28 @@ def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
         seq = shown
     motion = compute_body_motion(seq, cfg)
 
-    shots: list[Shot] = []
-    previous_time: float | None = None
+    candidates: list[Candidate] = []
     for contact in detect_swings(motion, cfg):
         feats = extract_features(motion, contact, cfg)
         if feats.path_length < cfg.min_swing_path:
             continue
-        cls: StrokeClass = classify_swing(feats, cfg)
+        wrist = wrist_speed_ms(seq, motion.orientation, feats, cfg)
+        if cfg.classifier == "learned":
+            x = learned.inputs(
+                feats, learned.wrists_at_contact(seq, motion.orientation, feats, wrist, cfg)
+            )
+            candidates.append(Candidate(feats, wrist, learned.classify(x), x))
+        else:
+            candidates.append(Candidate(feats, wrist, classify_swing(feats, cfg), None))
+
+    # The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
+    # estimated from the 2D pose and reads low, so only the comparison applies.
+    min_ms = cfg.min_wrist_ms if seq.world is not None else 0.0
+
+    shots: list[Shot] = []
+    previous_time: float | None = None
+    for cand in real_strokes(candidates, cfg, min_ms):
+        feats, wrist, cls = cand.features, cand.wrist_ms, cand.cls
         stroke = cls.stroke
         # An overhead swing after a pause (or at the start) is a serve.
         if stroke == "overhead" and (
@@ -111,13 +140,53 @@ def analyze(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> Analysis:
         ):
             stroke = "serve"
         shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
-        shot.swing_speed_ms = wrist_speed_ms(seq, motion.orientation, feats, cfg)
-        shot.ball_speed_kmh = ball_speed_kmh(stroke, shot.swing_speed_ms)
+        shot.swing_speed_ms = wrist
+        if cand.inputs is not None:
+            shot.ball_speed_kmh = learned.ball_speed_kmh(cand.inputs)
+            shot.model_inputs = cand.inputs
+        else:
+            shot.ball_speed_kmh = ball_speed_kmh(stroke, wrist)
         shots.append(shot)
         previous_time = feats.contact_time_s
 
     _rate_by_motion(shots)
     return Analysis(shots, motion.orientation, shown, view, corrected)
+
+
+def real_strokes(
+    candidates: list[Candidate], cfg: AnalysisConfig, min_ms: float
+) -> list[Candidate]:
+    """The candidates that are strokes (in time order).
+
+    Dropped: swings slower than min_ms (m/s); those next to a much faster one
+    (its preparation or recovery); and slower ones shortly before an overhead
+    swing (a serve's toss and take-back).
+    """
+    speed = [
+        min(c.wrist_ms, MAX_WRIST_MS) if math.isfinite(c.wrist_ms) else 0.0 for c in candidates
+    ]
+    times = [c.features.contact_time_s for c in candidates]
+
+    def outdone(i: int, j: int) -> bool:
+        """Is swing i part of swing j rather than a stroke of its own?"""
+        dt = times[j] - times[i]
+        if (
+            abs(dt) <= cfg.wrist_dominance_window_s
+            and speed[j] >= cfg.wrist_dominance_ratio * speed[i]
+        ):
+            return True
+        return (
+            candidates[j].cls.stroke == "overhead"
+            and candidates[i].cls.stroke != "overhead"
+            and 0 < dt <= cfg.serve_preparation_s
+            and speed[j] >= speed[i]
+        )
+
+    return [
+        c
+        for i, c in enumerate(candidates)
+        if speed[i] >= min_ms and not any(j != i and outdone(i, j) for j in range(len(candidates)))
+    ]
 
 
 def _group_key(shot: Shot) -> str:

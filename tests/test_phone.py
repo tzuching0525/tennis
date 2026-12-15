@@ -29,7 +29,7 @@ from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import analyze
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.scoring import Match, MatchFormat
-from tennis_ai.synthetic import DEMO_RALLY, make_rally
+from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally
 from tennis_ai.view import turn
 
 PHONE_DIR = Path(__file__).resolve().parents[1] / "phone"
@@ -86,6 +86,7 @@ def fixture_case(name: str, seq: PoseSequence, cfg: AnalysisConfig) -> dict:
             "score": s.rating.score if s.rating else None,
             "swing_speed_ms": s.swing_speed_ms,
             "ball_speed_kmh": s.ball_speed_kmh,
+            "model_inputs": s.model_inputs,
             "features": asdict(s.features),
         }
         for s in result.shots
@@ -104,6 +105,7 @@ def fixture_case(name: str, seq: PoseSequence, cfg: AnalysisConfig) -> dict:
                 "handedness": cfg.handedness,
                 "camera_view": cfg.camera_view,
                 "view_correction": cfg.view_correction,
+                "classifier": cfg.classifier,
             },
             "expected": {
                 "orientation": {
@@ -201,7 +203,11 @@ def _synthetic_cases() -> list[dict]:
                 name = f"{hand}-{view}-{fps}fps-{noise}px"
                 cases.append(fixture_case(name, seq, AnalysisConfig(handedness="auto")))
                 cases.append(
-                    fixture_case(name + "-given-hand", seq, AnalysisConfig(handedness=hand))
+                    fixture_case(
+                        name + "-given-hand-rules",
+                        seq,
+                        AnalysisConfig(handedness=hand, classifier="rules"),
+                    )
                 )
     # Missing detections: whole frames and single joints.
     seq, _ = make_rally(DEMO_RALLY, seed=7)
@@ -212,13 +218,35 @@ def _synthetic_cases() -> list[dict]:
     gaps = PoseSequence(kp, seq.fps, seq.width, seq.height)
     cases.append(fixture_case("missing-frames", gaps, AnalysisConfig(handedness="auto")))
     # With 3D landmarks, from a camera well off to the side: view correction.
-    for yaw, mode in ((0, "auto"), (55, "auto"), (55, "off"), (-70, "on")):
+    for yaw, mode, classifier in (
+        (0, "auto", "learned"),
+        (55, "auto", "learned"),
+        (55, "off", "learned"),
+        (-70, "on", "learned"),
+        (55, "auto", "rules"),
+    ):
         seq, _ = make_rally(DEMO_RALLY, seed=3)
         cases.append(
             fixture_case(
-                f"3d-yaw{yaw}-{mode}",
+                f"3d-yaw{yaw}-{mode}-{classifier}",
                 with_world(seq, yaw),
-                AnalysisConfig(handedness="auto", view_correction=mode),
+                AnalysisConfig(handedness="auto", view_correction=mode, classifier=classifier),
+            )
+        )
+    # A slower swing shortly before an overhead one is a serve's preparation.
+    specs = [
+        SwingSpec("groundstroke", "forehand", "slice"),
+        SwingSpec("overhead"),
+        SwingSpec("groundstroke", "backhand", "slice"),
+        SwingSpec("overhead"),
+    ]
+    seq, _ = make_rally(specs, interval_s=1.8, seed=9)
+    for classifier in ("learned", "rules"):
+        cases.append(
+            fixture_case(
+                f"serve-preparation-{classifier}",
+                with_world(seq, 0),
+                AnalysisConfig(handedness="auto", classifier=classifier),
             )
         )
     return cases
@@ -298,8 +326,20 @@ def test_phone_matches_python(tmp_path):
     # The 3D cases really exercise the view correction.
     corrected = {c["name"]: c["expected"]["view_corrected"] for c in cases if c["world"]}
     assert corrected == {
-        "3d-yaw0-auto": False,
-        "3d-yaw55-auto": True,
-        "3d-yaw55-off": False,
-        "3d-yaw-70-on": True,
+        "3d-yaw0-auto-learned": False,
+        "3d-yaw55-auto-learned": True,
+        "3d-yaw55-off-learned": False,
+        "3d-yaw-70-on-learned": True,
+        "3d-yaw55-auto-rules": True,
+        "serve-preparation-learned": False,
+        "serve-preparation-rules": False,
     }
+    # The swings before the overheads were dropped as their preparation.
+    for c in cases:
+        if c["name"].startswith("serve-preparation"):
+            assert [s["stroke"] for s in c["expected"]["shots"]] == ["serve", "overhead"]
+    # Both classifiers are compared, the learned one with the 3D wrist inputs too.
+    shots = [s for c in cases for s in c["expected"]["shots"]]
+    assert any(s["model_inputs"] is None for s in shots)
+    racket_ms = [s["model_inputs"][-4] for s in shots if s["model_inputs"]]
+    assert any(v is None for v in racket_ms) and any(v is not None for v in racket_ms)
