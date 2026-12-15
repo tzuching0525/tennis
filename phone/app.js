@@ -224,6 +224,7 @@ function sessionShot(shot) {
     label: shot.label_zh,
     speed: shot.ball_speed_kmh == null ? null : Math.round(shownSpeed(shot)),
     score: shot.rating && shot.rating.score != null ? Math.round(shot.rating.score) : null,
+    ball: shot.ball_seen ?? null, // the ball seen leaving the racket
     fixed: shot.fixed || null,
   };
 }
@@ -294,6 +295,12 @@ function shotRow(shot, { onFix, onClick } = {}) {
   const time = document.createElement('span');
   time.className = 'time';
   time.textContent = `${shot.t.toFixed(1)}s`;
+  if (shot.ball) {
+    const tag = document.createElement('small');
+    tag.className = 'ball-tag';
+    tag.textContent = '看到球';
+    time.append(tag);
+  }
   const label = document.createElement('span');
   label.className = 'label';
   if (onFix) {
@@ -475,7 +482,10 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // -------------------------------------------------------------------- video
-const vid = { result: null, shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false };
+const vid = {
+  result: null, shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false,
+  analysed: null, // { w, h, fps, duration, frames, balls }: what the analysis saw, for the ball marks and the data file
+};
 
 function showError(id, err) {
   const el = $(id);
@@ -517,9 +527,11 @@ async function analyzeVideoFile(file) {
     // models were trained).
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const seq = resample(frames, fps, w, h, 0, player.duration);
-    const result = analyze(seq, analysisConfig(), { impacts: await heard, balls: balls && balls.finish() });
+    const ballFrames = balls && balls.finish();
+    const result = analyze(seq, analysisConfig(), { impacts: await heard, balls: ballFrames });
+    vid.analysed = { w, h, fps, duration: player.duration, frames, balls: ballFrames };
     showVideoResult(file.name, result, frames);
-    return { result, frames };
+    return { result, frames, balls: ballFrames };
   } catch (err) {
     showError('video-error', err);
     return { error: String(err && err.message ? err.message : err) };
@@ -658,7 +670,10 @@ function soundNote(check) {
 // What the ball did (pipeline.by_ball).
 function ballNote(check) {
   if (!check) return '';
-  if (!check.used) return '影片裡看不清楚球被打出去，只用動作判斷';
+  if (!check.used) {
+    const n = check.confirmed + check.dropped;
+    return `影片裡看不清楚球被打出去（${n} 次揮拍只看到 ${check.confirmed} 次），只用動作判斷`;
+  }
   return `看到 ${check.confirmed} 次揮拍把球打出去，略過 ${check.dropped} 次沒打到球的動作`;
 }
 
@@ -728,6 +743,33 @@ function renderVideoShots() {
   }));
 }
 
+// The ball candidates (ball.js) in the analysed frame nearest t that move
+// (none at the same spot a frame or two before or after, as ball.hit counts
+// them): hollow circles. pose: the analysed pose, for the torso length.
+function drawBalls(view, t, pose) {
+  const balls = vid.analysed && vid.analysed.balls;
+  if (!balls || !balls.length) return;
+  let k = 0; let hi = balls.length - 1;
+  while (k < hi) { const mid = (k + hi) >> 1; if (balls[mid].t < t) k = mid + 1; else hi = mid; }
+  if (k > 0 && Math.abs(balls[k - 1].t - t) < Math.abs(balls[k].t - t)) k--;
+  if (Math.abs(balls[k].t - t) > 0.05) return;
+  const i = Math.max(0, Math.min(pose.n - 1, Math.round(balls[k].t * pose.fps)));
+  const j = pose.joints;
+  const torso = Math.hypot((j.left_shoulder.x[i] + j.right_shoulder.x[i] - j.left_hip.x[i] - j.right_hip.x[i]) / 2,
+    (j.left_shoulder.y[i] + j.right_shoulder.y[i] - j.left_hip.y[i] - j.right_hip.y[i]) / 2);
+  const still = 0.1 * (Number.isFinite(torso) ? torso : 50);
+  const near = [k - 2, k - 1, k + 1, k + 2].filter((n) => n >= 0 && n < balls.length).flatMap((n) => balls[n].blobs);
+  const { ctx, s, x0, y0, w } = view;
+  ctx.strokeStyle = '#ff8a00';
+  ctx.lineWidth = Math.max(2, w / 220);
+  for (const b of balls[k].blobs) {
+    if (near.some((o) => Math.hypot(b.x - o.x, b.y - o.y) <= still)) continue;
+    ctx.beginPath();
+    ctx.arc(x0 + b.x * s, y0 + b.y * s, Math.max(7, w / 45), 0, 2 * Math.PI);
+    ctx.stroke();
+  }
+}
+
 function drawVideo() {
   const player = $('player');
   const r = vid.result;
@@ -744,6 +786,7 @@ function drawVideo() {
     r.shots.forEach((s, k) => {
       if (i >= s.features.start_frame && i <= s.features.end_frame + Math.round(1.2 * pose.fps)) active = k;
     });
+    if ($('video-ball-marks').checked) drawBalls(view, player.currentTime, pose);
     if (active >= 0) {
       const s = r.shots[active];
       const arm = s.features.hitting_wrist === 'other'
@@ -816,6 +859,27 @@ function sessionCsv(session) {
 const stem = (name) => name.replace(/\.[^.]+$/, '');
 $('video-csv').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.csv`, sessionCsv(vid.session), 'text/csv'));
 $('video-json').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.json`, JSON.stringify(vid.session, null, 2), 'application/json'));
+
+// What the analysis saw, without any picture: the player's joints in each
+// analysed frame, the yellow spots that might be the ball, the shots (with the
+// user's corrections) and the settings. For finding out why a video goes wrong.
+function analysisData() {
+  const a = vid.analysed;
+  const round = (v, k) => (Number.isFinite(v) ? Math.round(v * k) / k : null);
+  return {
+    kind: 'tennis-phone-analysis', version: 1, app: APP_VERSION, name: vid.session.name, date: vid.session.date,
+    width: a.w, height: a.h, fps: a.fps, duration: a.duration, joints: JOINT_NAMES,
+    settings: { ...settings }, config: analysisConfig(),
+    frames: a.frames.map((f) => [round(f.t, 1e4), f.pts && Array.from(f.pts, (v) => round(v, 10)),
+      f.world && Array.from(f.world, (v) => round(v, 1e4))]),
+    balls: a.balls && a.balls.map((f) => [round(f.t, 1e4),
+      f.blobs.map((b) => [round(b.x, 10), round(b.y, 10), round(b.size, 1e3), round(b.aspect, 100)])]),
+    ball: vid.result.ball, sound: vid.result.sound, view: vid.session.view,
+    shots: vid.session.shots,
+  };
+}
+$('video-data').addEventListener('click', () => vid.session && vid.analysed && download(
+  `${stem(vid.session.name)}-analysis.json`, JSON.stringify(analysisData()), 'application/json'));
 
 // -------------------------------------------------------------------- score
 let match = null;

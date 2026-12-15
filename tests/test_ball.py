@@ -129,6 +129,29 @@ def test_a_ball_hit_away_from_the_racket():
     assert not ball.hit(frames, seq, contact + 1.0)
 
 
+def test_a_ball_hit_is_seen_when_frames_are_skipped():
+    """A busy phone skips a frame now and then: the ball's path is followed by time."""
+    seq, kp = standing()
+    L = torso(kp)
+    hand = kp[LANDMARKS["right_wrist"]]
+    contact = 0.7
+    top = hand + (0.0, -1.0 * L)
+
+    def served(t):
+        dt = t - contact
+        if dt < 0:
+            return top[0], top[1] + 5 * L * dt
+        return top[0] + 25 * L * dt, top[1] - 8 * L * dt
+
+    frames = ball_frames(seq, kp, served)
+    for every in (3, 4):  # every third or fourth frame missing, starting here and there
+        for skip in range(every):
+            some = [f for k, f in enumerate(frames) if k % every != skip]
+            assert ball.hit(some, seq, contact), (every, skip)
+    # Not when the frames are too far apart to join.
+    assert not ball.hit(frames[::3], seq, contact)
+
+
 def test_a_ball_coming_down_and_caught_or_bounced_is_not_hit():
     seq, kp = standing()
     L = torso(kp)
@@ -220,3 +243,42 @@ def test_ball_frames_are_saved_with_the_pose(tmp_path):
     seq.balls = None
     seq.save(tmp_path / "q.npz")
     assert PoseSequence.load(tmp_path / "q.npz").balls is None
+
+
+def test_a_phone_analysis_file_is_read_back(tmp_path):
+    """scripts/phone_data.py: the phone's poses and ball spots give the same shots."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "phone_data.py"
+    spec = importlib.util.spec_from_file_location("phone_data", path)
+    phone_data = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(phone_data)
+
+    seq, contacts, _ = _rally()
+    balls = make_ball_frames(seq, contacts[2:])
+    names = list(LANDMARKS)  # the phone's JOINT_NAMES
+    index = [LANDMARKS[name] for name in names]
+    frames = [
+        [i / seq.fps, seq.keypoints[i, index].ravel().tolist(), None] for i in range(seq.num_frames)
+    ]
+    data = {
+        "kind": "tennis-phone-analysis",
+        "fps": seq.fps,
+        "width": seq.width,
+        "height": seq.height,
+        "duration": (seq.num_frames - 1) / seq.fps,
+        "joints": names,
+        "config": {"handedness": "auto"},
+        "frames": frames,
+        "balls": [[f.t, [[b.x, b.y, b.size, b.aspect] for b in f.blobs]] for f in balls],
+        "shots": [],
+    }
+    (tmp_path / "a.json").write_text(json.dumps(data), encoding="utf-8")
+    back, back_balls, _ = phone_data.load(tmp_path / "a.json")
+    assert back_balls == balls
+    cfg = phone_data.config(data)
+    want = [s.time_s for s in analyze(seq, cfg, balls=balls).shots]
+    assert [s.time_s for s in analyze(back, cfg, balls=back_balls).shots] == want
+    assert want == contacts[2:]

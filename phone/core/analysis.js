@@ -900,6 +900,7 @@ export function makeShot(index, stroke, cls, features, cfg = DEFAULT_CONFIG) {
     swing_speed_ms: null, // estimated from the swing, not measured on the ball
     ball_speed_kmh: null,
     model_inputs: null, // learned.inputs, when the learned models classified it
+    ball_seen: null, // the ball seen leaving the racket (null: not looked for)
   };
 }
 
@@ -940,7 +941,8 @@ export function bySound(candidates, impacts, cfg) {
 export function byBall(candidates, frames, pose, cfg) {
   if (!frames || !cfg.use_ball) return { candidates, check: null };
   const seen = candidates.map((c) => ballHit(frames, pose, c.features.contact_time_s));
-  const kept = candidates.filter((c, k) => seen[k]);
+  const marked = candidates.map((c, k) => ({ ...c, ball_seen: seen[k] }));
+  const kept = marked.filter((c) => c.ball_seen);
   const share = fasterHalfShare(candidates, seen);
   const used = kept.length > 0 && share >= cfg.ball_min_seen;
   const check = {
@@ -950,7 +952,7 @@ export function byBall(candidates, frames, pose, cfg) {
     seen: pyRound(share * 100) / 100,
     used,
   };
-  return { candidates: used ? kept : candidates, check };
+  return { candidates: used ? kept : marked, check };
 }
 
 // pipeline.faster_half_share: the share of the faster half of the candidates
@@ -1018,11 +1020,12 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const minMs = clean.world ? cfg.min_wrist_ms : 0;
   const shots = [];
   let previous = null;
-  for (const { features, wrist, cls, inputs: x } of realStrokes(seen.candidates, cfg, minMs)) {
+  for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of realStrokes(seen.candidates, cfg, minMs)) {
     let stroke = cls.stroke;
     if (stroke === 'overhead' && isServe(features.contact_time_s, previous, cfg)) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
     shot.swing_speed_ms = wrist;
+    shot.ball_seen = ballSeen ?? null;
     if (x) {
       shot.ball_speed_kmh = learnedBallSpeedKmh(x);
       shot.model_inputs = x;

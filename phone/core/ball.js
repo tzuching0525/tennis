@@ -26,6 +26,7 @@ const SEED_SPAN = [0.2, 6.0];
 const SEED_BEND = [0.1, 0.15];
 const SEED_SIZES = 3.0;
 const GATE = [0.3, 0.3];
+const MAX_STEP_S = 2.5 / ANALYSIS_FPS;
 
 const WINDOW_S = [-0.35, 0.45];
 const CONTACT_S = [-0.2, 0.3];
@@ -252,11 +253,13 @@ function moving(w) {
   });
 }
 
-function seed(blobs, k, a, torso) {
+function seed(blobs, times, k, a, torso) {
+  const u = (times[k + 1] - times[k]) / (times[k + 2] - times[k]);
+  const frames = ((times[k + 2] - times[k]) * ANALYSIS_FPS) / 2;
   for (const [ic, c] of blobs[k + 2].entries()) {
     const span = Math.hypot(c.x - a.x, c.y - a.y) / torso;
-    if (!(span >= SEED_SPAN[0] && span <= SEED_SPAN[1])) continue;
-    const mx = (a.x + c.x) / 2; const my = (a.y + c.y) / 2;
+    if (!(span / frames >= SEED_SPAN[0] && span / frames <= SEED_SPAN[1])) continue;
+    const mx = a.x + u * (c.x - a.x); const my = a.y + u * (c.y - a.y);
     for (const [ib, b] of blobs[k + 1].entries()) {
       if (Math.hypot(b.x - mx, b.y - my) / torso > SEED_BEND[0] + SEED_BEND[1] * span) continue;
       const sizes = [a.size, b.size, c.size].sort((p, q) => p - q);
@@ -267,15 +270,16 @@ function seed(blobs, k, a, torso) {
   return null;
 }
 
-function extend(track, blobs, direction, torso, used) {
+function extend(track, blobs, times, direction, torso, used) {
   for (;;) {
     const keys = [...track.keys()].sort((p, q) => p - q);
     const [k1, k2] = direction === 1 ? [keys[keys.length - 2], keys[keys.length - 1]] : [keys[1], keys[0]];
     const p1 = track.get(k1)[1]; const p2 = track.get(k2)[1];
     const nk = k2 + direction;
-    if (nk < 0 || nk >= blobs.length) return;
-    const px = 2 * p2.x - p1.x; const py = 2 * p2.y - p1.y;
-    const gate = GATE[0] * torso + GATE[1] * Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    if (nk < 0 || nk >= blobs.length || Math.abs(times[nk] - times[k2]) > MAX_STEP_S) return;
+    const f = (times[nk] - times[k2]) / (times[k2] - times[k1]);
+    const px = p2.x + f * (p2.x - p1.x); const py = p2.y + f * (p2.y - p1.y);
+    const gate = GATE[0] * torso + GATE[1] * f * Math.hypot(p2.x - p1.x, p2.y - p1.y);
     let best = null;
     for (const [iq, q] of blobs[nk].entries()) {
       if (used.has(`${nk},${iq}`)) continue;
@@ -287,18 +291,19 @@ function extend(track, blobs, direction, torso, used) {
   }
 }
 
-function tracks(blobs, torsos) {
+function tracks(blobs, torsos, times) {
   const out = [];
   const used = new Set();
   for (let k = 0; k < blobs.length - 2; k++) {
     const torso = torsos[k + 1];
     if (!Number.isFinite(torso)) continue;
+    if (times[k + 1] - times[k] > MAX_STEP_S || times[k + 2] - times[k + 1] > MAX_STEP_S) continue;
     for (const [ia, a] of blobs[k].entries()) {
       if (used.has(`${k},${ia}`)) continue;
-      const s = seed(blobs, k, a, torso);
+      const s = seed(blobs, times, k, a, torso);
       if (!s) continue;
       const track = new Map([[k, [ia, a]], [k + 1, s[0]], [k + 2, s[1]]]);
-      for (const direction of [1, -1]) extend(track, blobs, direction, torso, used);
+      for (const direction of [1, -1]) extend(track, blobs, times, direction, torso, used);
       for (const [kk, [ii]] of track) used.add(`${kk},${ii}`);
       out.push([...track.keys()].sort((p, q) => p - q).map((kk) => [kk, track.get(kk)[1]]));
     }
@@ -325,7 +330,7 @@ export function ballHit(frames, seq, contact) {
   const w = windowAround(frames, seq, contact);
   const blobs = moving(w);
   const [lo, hi] = CONTACT_S;
-  for (const track of tracks(blobs, w.torso)) {
+  for (const track of tracks(blobs, w.torso, w.t)) {
     const [k0, a] = track[0];
     const [k1, b] = track[Math.min(2, track.length - 1)];
     if (lo <= w.t[k0] - contact && w.t[k0] - contact <= hi) {
@@ -341,17 +346,18 @@ export function ballHit(frames, seq, contact) {
     const [kp, p] = track[track.length - 2];
     if (!(lo <= w.t[ke] - contact && w.t[ke] - contact <= hi) || atRacket(w, ke, e) === null) continue;
     const torso = w.torso[ke];
-    const vx = (e.x - p.x) / (ke - kp); const vy = (e.y - p.y) / (ke - kp);
+    const vx = (e.x - p.x) / (w.t[ke] - w.t[kp]); const vy = (e.y - p.y) / (w.t[ke] - w.t[kp]);
     for (const gap of [1, 2]) {
       const kn = ke + gap;
       if (kn >= blobs.length) break;
-      const px = e.x + vx * gap; const py = e.y + vy * gap;
+      const dt = w.t[kn] - w.t[ke];
+      const px = e.x + vx * dt; const py = e.y + vy * dt;
       for (const q of blobs[kn]) {
         const off = Math.hypot(q.x - px, q.y - py) / torso;
         const jump = Math.hypot(q.x - e.x, q.y - e.y) / torso;
         const sizes = Math.max(q.size, e.size) / Math.min(q.size, e.size);
-        const speed = jump / (w.t[kn] - w.t[ke]);
-        if (off >= TURN_OFF && jump <= TURN_JUMP * gap && sizes <= TURN_SIZES && q.aspect <= TURN_ASPECT
+        const speed = jump / dt;
+        if (off >= TURN_OFF && jump <= TURN_JUMP * dt * ANALYSIS_FPS && sizes <= TURN_SIZES && q.aspect <= TURN_ASPECT
           && speed >= LEAVE_SPEED) return true;
       }
     }

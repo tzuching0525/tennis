@@ -3,7 +3,7 @@
 // model and MediaPipe's code from the CDN: saved on first use, then served
 // from the phone (they are large and their URLs are versioned).
 
-const VERSION = 'tennis-phone-v4';
+const VERSION = 'tennis-phone-v5';
 const APP_FILES = [
   './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest',
   'core/analysis.js', 'core/learned-model.js', 'core/live.js', 'core/pose-engine.js', 'core/scoring.js',

@@ -97,6 +97,7 @@ def fixture_case(
             "score": s.rating.score if s.rating else None,
             "swing_speed_ms": s.swing_speed_ms,
             "ball_speed_kmh": s.ball_speed_kmh,
+            "ball_seen": s.ball_seen,
             "model_inputs": s.model_inputs,
             "features": asdict(s.features),
         }
@@ -272,6 +273,8 @@ def _synthetic_cases() -> list[dict]:
     cases.append(
         fixture_case("ball-partly", seq, AnalysisConfig(), balls=make_ball_frames(seq, hit[::4]))
     )
+    gaps = [f for k, f in enumerate(make_ball_frames(seq, hit)) if k % 4 != 2]  # a busy phone
+    cases.append(fixture_case("ball-gaps", seq, AnalysisConfig(), balls=gaps))
     cases.append(
         fixture_case(
             "ball-still", seq, AnalysisConfig(), balls=make_ball_frames(seq, [], still=still)
@@ -331,6 +334,10 @@ def _turned_balls(seq: PoseSequence, hits: list[float], fps: float = 30.0) -> li
                 blobs.append(ball.Blob(x, wy - 3 * torso, 0.14, 1.6))
         out.append(ball.BallFrame(t, tuple(sorted(blobs, key=lambda b: (b.y, b.x)))))
     return out
+
+
+def shots_of(cases: list[dict]) -> list[dict]:
+    return [s for c in cases for s in c["expected"]["shots"]]
 
 
 def with_world(seq: PoseSequence, yaw_deg: float) -> PoseSequence:
@@ -611,10 +618,12 @@ def test_phone_matches_python(tmp_path):
     # The ball cases drop the swings that sent no ball away; too few balls, or
     # only still ones, are ignored.
     seen = {c["name"]: c["expected"]["ball"] for c in cases if c["balls"] is not None}
-    for name in ("ball-confirms", "ball-turned"):
+    for name in ("ball-confirms", "ball-turned", "ball-gaps"):
         assert seen[name]["used"] and seen[name]["dropped"] == 2, name
     assert not seen["ball-partly"]["used"] and not seen["ball-still"]["used"]
     assert seen["ball-still"]["confirmed"] == 0 and seen["ball-off"] is None
+    flags = [s["ball_seen"] for c in cases if c["balls"] for s in c["expected"]["shots"]]
+    assert True in flags and False in flags and None in [s["ball_seen"] for s in shots_of(cases)]
     practice = next(c for c in cases if c["name"] == "serve-practice-ball")
     assert [s["stroke"] for s in practice["expected"]["shots"]] == ["serve"] * 3
     # The sound cases confirm some swings, ignore unrelated sounds, and drop

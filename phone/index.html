@@ -70,6 +70,7 @@
           <option value="0.25">0.25×</option>
         </select>
         <span class="tip" id="video-clock"></span>
+        <label class="tip"><input type="checkbox" id="video-ball-marks" checked> 標出找到的球</label>
       </div>
       <div class="seek">
         <input type="range" id="video-seek" min="0" max="1000" step="1" value="0" aria-label="播放位置">
@@ -80,7 +81,10 @@
       <div class="row">
         <button id="video-csv">下載 CSV</button>
         <button id="video-json">下載 JSON</button>
+        <button id="video-data">下載分析資料</button>
       </div>
+      <p class="tip">橘色圓圈是 app 找到、會動的黃色點（可能是球）；「看到球」表示那一拍看到球被打出去。
+        「下載分析資料」只有骨架和黃色點的座標，沒有影像，可以用來找出判斷錯的原因。</p>
     </div>
   </section>
 

@@ -38,6 +38,7 @@ class Shot:
     swing_speed_ms: float | None = None
     ball_speed_kmh: float | None = None
     model_inputs: list[float] | None = None  # what the learned models saw
+    ball_seen: bool | None = None  # the ball seen leaving the racket (None: not looked for)
 
     @property
     def time_s(self) -> float:
@@ -64,6 +65,7 @@ class Shot:
             "rating": self.rating.to_dict() if self.rating else None,
             "swing_speed_ms": _round(self.swing_speed_ms, 2),
             "ball_speed_kmh": _round(self.ball_speed_kmh, 0),
+            "ball_seen": self.ball_seen,
             "features": self.features.to_dict(),
             **self.extras,
         }
@@ -82,6 +84,7 @@ class Candidate:
     cls: StrokeClass
     inputs: list[float] | None  # learned.inputs, with the learned classifier
     impact_db: float | None = None  # loudness of its impact sound, when the sound confirmed it
+    ball_seen: bool | None = None  # the ball seen leaving the racket (None: not looked for)
 
 
 @dataclass
@@ -161,6 +164,7 @@ def analyze(
             stroke = "serve"
         shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
         shot.swing_speed_ms = wrist
+        shot.ball_seen = cand.ball_seen
         if cand.inputs is not None:
             shot.ball_speed_kmh = learned.ball_speed_kmh(cand.inputs)
             shot.model_inputs = cand.inputs
@@ -232,7 +236,8 @@ def by_ball(
     if frames is None or not cfg.use_ball:
         return candidates, None
     seen = [ball.hit(frames, pose, c.features.contact_time_s) for c in candidates]
-    kept = [c for c, s in zip(candidates, seen, strict=True) if s]
+    candidates = [replace(c, ball_seen=s) for c, s in zip(candidates, seen, strict=True)]
+    kept = [c for c in candidates if c.ball_seen]
     share = faster_half_share(candidates, seen)
     used = bool(kept) and share >= cfg.ball_min_seen
     check = {

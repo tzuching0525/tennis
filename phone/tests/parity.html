@@ -81,7 +81,7 @@ function compare(c, result) {
   }
   result.shots.forEach((s, i) => {
     const e = exp.shots[i];
-    for (const k of ['contact_frame', 'stroke', 'side', 'spin']) {
+    for (const k of ['contact_frame', 'stroke', 'side', 'spin', 'ball_seen']) {
       if (s[k] !== e[k]) problems.push(`shot ${i} ${k}: ${s[k]} != ${e[k]}`);
     }
     for (const k of ['confidence', 'swing_speed_ms', 'ball_speed_kmh']) {

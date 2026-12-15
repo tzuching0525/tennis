@@ -42,11 +42,14 @@ LIMB_RADIUS = 0.2  # torso lengths around the arms, legs and torso: the body, no
 HEAD_RADIUS = 0.45
 STILL_S = 0.1  # torso lengths: a blob with one this near in the frames around is not moving
 
-# Tracks: three blobs in consecutive frames make a seed, extended both ways.
-SEED_SPAN = (0.2, 6.0)  # torso lengths from the first to the third
-SEED_BEND = (0.1, 0.15)  # the middle one within a + b * span of the halfway point
+# Tracks: three blobs in consecutive analysed frames make a seed, extended
+# both ways. Positions are predicted by time: on the phone a frame is now and
+# then skipped.
+SEED_SPAN = (0.2, 6.0)  # torso lengths from the first to the third, two frames apart
+SEED_BEND = (0.1, 0.15)  # the middle one within a + b * span of where it should be
 SEED_SIZES = 3.0  # largest / smallest blob
 GATE = (0.3, 0.3)  # the next blob within a torso lengths + b * the last step of the prediction
+MAX_STEP_S = 2.5 / ANALYSIS_FPS  # frames farther apart are not joined (one may be missing)
 
 # A hit, around a swing's contact time.
 WINDOW_S = (-0.35, 0.45)  # ball frames looked at
@@ -56,7 +59,7 @@ AWAY = 0.5  # torso lengths the ball gets farther from the hands ...
 AWAY_FRAMES = 3  # ... in this many frames (on a serve the hand follows the ball a while)
 LEAVE_SPEED = 12.0  # torso lengths per second
 TURN_OFF = 1.2  # torso lengths from where the ball was going
-TURN_JUMP = 3.0  # torso lengths per frame, at most
+TURN_JUMP = 3.0  # torso lengths per frame (1 / ANALYSIS_FPS), at most
 TURN_SIZES = 2.0
 TURN_ASPECT = 3.0
 
@@ -374,38 +377,44 @@ def _moving(w: _Frames) -> list[list[Blob]]:
     return out
 
 
-def _tracks(blobs: list[list[Blob]], torsos: list[float]) -> list[list[tuple[int, Blob]]]:
-    """Ball paths: seeds of three evenly spaced blobs in a row, extended both ways."""
+def _tracks(
+    blobs: list[list[Blob]], torsos: list[float], times: list[float]
+) -> list[list[tuple[int, Blob]]]:
+    """Ball paths: seeds of three blobs in a row moving evenly, extended both ways."""
     tracks: list[list[tuple[int, Blob]]] = []
     used: set[tuple[int, int]] = set()
     for k in range(len(blobs) - 2):
         torso = torsos[k + 1]
         if not math.isfinite(torso):
             continue
+        if times[k + 1] - times[k] > MAX_STEP_S or times[k + 2] - times[k + 1] > MAX_STEP_S:
+            continue
         for ia, a in enumerate(blobs[k]):
             if (k, ia) in used:
                 continue
-            seed = _seed(blobs, k, a, torso)
+            seed = _seed(blobs, times, k, a, torso)
             if seed is None:
                 continue
             track = {k: (ia, a), k + 1: seed[0], k + 2: seed[1]}
             for direction in (1, -1):
-                _extend(track, blobs, direction, torso, used)
+                _extend(track, blobs, times, direction, torso, used)
             for kk, (ii, _) in track.items():
                 used.add((kk, ii))
             tracks.append([(kk, track[kk][1]) for kk in sorted(track)])
     return tracks
 
 
-def _seed(blobs, k, a, torso):
+def _seed(blobs, times, k, a, torso):
     # Blobs already on a path may start another: a stray seed can take a
     # ball's later blobs, and the ball's own path must still be found.
     lo, hi = SEED_SPAN
+    u = (times[k + 1] - times[k]) / (times[k + 2] - times[k])  # where the middle one is due
+    frames = (times[k + 2] - times[k]) * ANALYSIS_FPS / 2  # 1 when no frame is missing
     for ic, c in enumerate(blobs[k + 2]):
         span = math.hypot(c.x - a.x, c.y - a.y) / torso
-        if not lo <= span <= hi:
+        if not lo <= span / frames <= hi:
             continue
-        mx, my = (a.x + c.x) / 2, (a.y + c.y) / 2
+        mx, my = a.x + u * (c.x - a.x), a.y + u * (c.y - a.y)
         for ib, b in enumerate(blobs[k + 1]):
             if math.hypot(b.x - mx, b.y - my) / torso > SEED_BEND[0] + SEED_BEND[1] * span:
                 continue
@@ -416,16 +425,17 @@ def _seed(blobs, k, a, torso):
     return None
 
 
-def _extend(track, blobs, direction, torso, used) -> None:
+def _extend(track, blobs, times, direction, torso, used) -> None:
     while True:
         keys = sorted(track)
         k1, k2 = (keys[-2], keys[-1]) if direction == 1 else (keys[1], keys[0])
         p1, p2 = track[k1][1], track[k2][1]
         nk = k2 + direction
-        if not 0 <= nk < len(blobs):
+        if not 0 <= nk < len(blobs) or abs(times[nk] - times[k2]) > MAX_STEP_S:
             return
-        px, py = 2 * p2.x - p1.x, 2 * p2.y - p1.y
-        gate = GATE[0] * torso + GATE[1] * math.hypot(p2.x - p1.x, p2.y - p1.y)
+        f = (times[nk] - times[k2]) / (times[k2] - times[k1])  # 1 for evenly spaced frames
+        px, py = p2.x + f * (p2.x - p1.x), p2.y + f * (p2.y - p1.y)
+        gate = GATE[0] * torso + GATE[1] * f * math.hypot(p2.x - p1.x, p2.y - p1.y)
         best = None
         for iq, q in enumerate(blobs[nk]):
             if (nk, iq) in used:
@@ -460,7 +470,7 @@ def hit(frames: list[BallFrame], seq: PoseSequence, contact_s: float) -> bool:
     w = _window(frames, seq, contact_s)
     blobs = _moving(w)
     lo, hi = CONTACT_S
-    for track in _tracks(blobs, w.torso):
+    for track in _tracks(blobs, w.torso, w.t):
         (k0, a), (k1, b) = track[0], track[min(2, len(track) - 1)]
         # leaving the racket
         if lo <= w.t[k0] - contact_s <= hi:
@@ -476,20 +486,21 @@ def hit(frames: list[BallFrame], seq: PoseSequence, contact_s: float) -> bool:
         if not lo <= w.t[ke] - contact_s <= hi or _at_racket(w, ke, e) is None:
             continue
         torso = w.torso[ke]
-        vx, vy = (e.x - p.x) / (ke - kp), (e.y - p.y) / (ke - kp)
-        for gap in (1, 2):
+        vx, vy = (e.x - p.x) / (w.t[ke] - w.t[kp]), (e.y - p.y) / (w.t[ke] - w.t[kp])
+        for gap in (1, 2):  # the next frame or the one after
             kn = ke + gap
             if kn >= len(blobs):
                 break
-            px, py = e.x + vx * gap, e.y + vy * gap
+            dt = w.t[kn] - w.t[ke]
+            px, py = e.x + vx * dt, e.y + vy * dt
             for q in blobs[kn]:
                 off = math.hypot(q.x - px, q.y - py) / torso
                 jump = math.hypot(q.x - e.x, q.y - e.y) / torso
                 sizes = max(q.size, e.size) / min(q.size, e.size)
-                speed = jump / (w.t[kn] - w.t[ke])
+                speed = jump / dt
                 if (
                     off >= TURN_OFF
-                    and jump <= TURN_JUMP * gap
+                    and jump <= TURN_JUMP * dt * ANALYSIS_FPS
                     and sizes <= TURN_SIZES
                     and q.aspect <= TURN_ASPECT
                     and speed >= LEAVE_SPEED
