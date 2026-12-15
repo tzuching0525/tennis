@@ -69,6 +69,9 @@ class AnalysisConfig:
     # serve's toss or take-back. On THETIS serves it removed 45% of the extra
     # detections; in real play it dropped another 0.6% of strokes.
     serve_preparation_s: float = 2.0
+    # Serve practice: only overhead swings count, and each is a serve. Bouncing
+    # the ball, walking and picking balls up move the wrist like a groundstroke.
+    serves_only: bool = False
     # Keep only swings that come with the sound of the ball on the strings, when
     # the video has a soundtrack where some swing does (sound.py). Off by
     # default: bouncing the ball on the strings before a serve sounds the same.

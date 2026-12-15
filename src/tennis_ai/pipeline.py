@@ -148,6 +148,8 @@ def analyze(
         else:
             candidates.append(Candidate(feats, wrist, classify_swing(feats, cfg), None))
 
+    if cfg.serves_only:
+        candidates = [c for c in candidates if c.cls.stroke == "overhead"]
     candidates, sound_check = by_sound(candidates, impacts, cfg)
     candidates, ball_check = by_ball(candidates, balls, shown, cfg)
 
@@ -160,7 +162,9 @@ def analyze(
     for cand in real_strokes(candidates, cfg, min_ms):
         feats, wrist, cls = cand.features, cand.wrist_ms, cand.cls
         stroke = cls.stroke
-        if stroke == "overhead" and is_serve(feats.contact_time_s, previous, cfg):
+        if stroke == "overhead" and (
+            cfg.serves_only or is_serve(feats.contact_time_s, previous, cfg)
+        ):
             stroke = "serve"
         shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
         shot.swing_speed_ms = wrist

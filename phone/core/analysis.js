@@ -80,6 +80,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   lob_min_finish_height: 1.2,
   serve_min_gap_s: 4.0,
   serve_after_serve_s: 2.5,
+  serves_only: false, // serve practice: only overhead swings, each a serve
 });
 export const ARM_TRAVEL_WINDOW_S = 0.1; // swing.ARM_TRAVEL_WINDOW_S
 
@@ -1013,7 +1014,8 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
       candidates.push({ features, wrist, cls: classifySwing(features, cfg), inputs: null });
     }
   }
-  const heard = bySound(candidates, options.impacts, cfg);
+  const swings = cfg.serves_only ? candidates.filter((c) => c.cls.stroke === 'overhead') : candidates;
+  const heard = bySound(swings, options.impacts, cfg);
   const seen = byBall(heard.candidates, options.balls, shown, cfg);
   // The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
   // estimated from the 2D pose and reads low, so only the comparison applies.
@@ -1022,7 +1024,7 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   let previous = null;
   for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of realStrokes(seen.candidates, cfg, minMs)) {
     let stroke = cls.stroke;
-    if (stroke === 'overhead' && isServe(features.contact_time_s, previous, cfg)) stroke = 'serve';
+    if (stroke === 'overhead' && (cfg.serves_only || isServe(features.contact_time_s, previous, cfg))) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
     shot.swing_speed_ms = wrist;
     shot.ball_seen = ballSeen ?? null;

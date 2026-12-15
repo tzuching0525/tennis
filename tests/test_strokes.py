@@ -85,6 +85,23 @@ def test_overheads_in_serve_practice_are_serves():
     assert [s.stroke for s in analyze_pose(seq, alone)] == ["serve", "overhead", "overhead"]
 
 
+def test_serve_practice_mode_keeps_only_overheads_as_serves():
+    """With serves_only, other swings (bouncing the ball, walking) are not shots and
+    every overhead is a serve, even right after another swing."""
+    specs = [
+        SwingSpec("groundstroke", "forehand", "slice"),
+        SwingSpec("overhead"),
+        SwingSpec("groundstroke", "backhand", "slice"),
+        SwingSpec("overhead"),
+    ]
+    seq, times = make_rally(specs, interval_s=3.0)
+    cfg = rules_config()
+    assert [s.stroke for s in analyze_pose(seq, cfg)] == ["groundstroke", "overhead"] * 2
+    shots = analyze_pose(seq, cfg.with_overrides(serves_only=True))
+    assert [s.stroke for s in shots] == ["serve", "serve"]
+    assert [s.time_s for s in shots] == pytest.approx([times[1], times[3]], abs=0.1)
+
+
 def test_wrong_handedness_swaps_forehand_and_backhand():
     seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], "left", "behind")
     # Told the player is right-handed (and where the camera is), a lefty's

@@ -35,7 +35,7 @@ const MATCH_KEY = 'tennis-phone-match';
 // impactSound replaced sound (on by default before): bouncing the ball on the
 // strings before a serve sounds like a hit, so the ball is looked for instead.
 const settings = {
-  hand: 'auto', model: 'full', view: 'auto', impactSound: false, ball: true,
+  hand: 'auto', model: 'full', view: 'auto', impactSound: false, ball: true, servesOnly: false,
   voice: true, saySpeed: true, sayScore: true, speedScale: 1,
   ...store.get(SETTINGS_KEY, {}),
 };
@@ -57,7 +57,7 @@ function githubTarget() {
 function analysisConfig() {
   return {
     ...DEFAULT_CONFIG, handedness: settings.hand, view_correction: settings.view,
-    use_sound: settings.impactSound, use_ball: settings.ball,
+    use_sound: settings.impactSound, use_ball: settings.ball, serves_only: settings.servesOnly,
   };
 }
 
@@ -1081,6 +1081,16 @@ bindSetting('set-hand', 'hand');
 bindSetting('set-model', 'model');
 bindSetting('set-view', 'view');
 bindSetting('set-ball', 'ball');
+// Serve practice: one switch on the live and the video tab.
+const servesBoxes = ['set-serves-only', 'set-serves-only-live'].map($);
+for (const box of servesBoxes) {
+  box.checked = !!settings.servesOnly;
+  box.addEventListener('change', () => {
+    settings.servesOnly = box.checked;
+    for (const other of servesBoxes) other.checked = box.checked;
+    saveSettings();
+  });
+}
 for (const [id, key] of [['gh-repo', 'repo'], ['gh-token', 'token']]) {
   $(id).value = github[key];
   $(id).addEventListener('change', () => { github[key] = $(id).value.trim(); store.set(GITHUB_KEY, github); });

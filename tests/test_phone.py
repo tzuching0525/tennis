@@ -125,6 +125,7 @@ def fixture_case(
                 "use_sound": cfg.use_sound,
                 "use_ball": cfg.use_ball,
                 "ball_min_seen": cfg.ball_min_seen,
+                "serves_only": cfg.serves_only,
             },
             "expected": {
                 "orientation": {
@@ -292,6 +293,8 @@ def _synthetic_cases() -> list[dict]:
     cases.append(fixture_case("serve-practice-sound", seq, on, practice))
     served = make_ball_frames(seq, contacts[1::2])
     cases.append(fixture_case("serve-practice-ball", seq, AnalysisConfig(), balls=served))
+    # Serve practice: only the overheads count, each a serve.
+    cases.append(fixture_case("serves-only", seq, AnalysisConfig(serves_only=True)))
     seq, _ = make_rally(DEMO_RALLY, seed=2)
     turned = _turned_balls(seq, hit)
     cases.append(fixture_case("ball-turned", seq, AnalysisConfig(), balls=turned))
@@ -624,6 +627,8 @@ def test_phone_matches_python(tmp_path):
     assert seen["ball-still"]["confirmed"] == 0 and seen["ball-off"] is None
     flags = [s["ball_seen"] for c in cases if c["balls"] for s in c["expected"]["shots"]]
     assert True in flags and False in flags and None in [s["ball_seen"] for s in shots_of(cases)]
+    only = next(c for c in cases if c["name"] == "serves-only")
+    assert [s["stroke"] for s in only["expected"]["shots"]] == ["serve"] * 3
     practice = next(c for c in cases if c["name"] == "serve-practice-ball")
     assert [s["stroke"] for s in practice["expected"]["shots"]] == ["serve"] * 3
     # The sound cases confirm some swings, ignore unrelated sounds, and drop
@@ -644,6 +649,7 @@ def test_phone_matches_python(tmp_path):
         "3d-yaw55-auto-rules": True,
         "serve-practice-sound": False,
         "serve-practice-ball": False,
+        "serves-only": False,
         "serve-preparation-learned": False,
         "serve-preparation-rules": False,
     }

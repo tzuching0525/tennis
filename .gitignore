@@ -22,6 +22,8 @@ models/
 # Videos and analysis outputs are large and personal: keep them out of git
 *.mp4
 *.mov
+*.m4v
+*.3gp
 *.avi
 *.mkv
 *.npz
