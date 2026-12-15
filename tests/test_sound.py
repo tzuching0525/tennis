@@ -101,7 +101,9 @@ def _candidate(t: float, stroke: str, speed: float, db: float | None) -> Candida
 
 
 def test_a_quiet_bounce_before_a_serve_is_not_a_stroke():
-    cfg = AnalysisConfig()
+    # The sound rule alone: by its speed (0.4 of the serve's) the bounce would
+    # also be the serve's routine.
+    cfg = AnalysisConfig(serve_routine_ratio=0.0)
 
     def kept(cands):
         return [c.features.contact_time_s for c in real_strokes(cands, cfg, 1.5)]

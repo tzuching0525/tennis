@@ -50,7 +50,6 @@ def _config_from_args(args: argparse.Namespace) -> AnalysisConfig:
     return AnalysisConfig(
         handedness=args.hand,
         camera_view=args.view,
-        serves_only=getattr(args, "serves_only", False),
     )
 
 
@@ -232,11 +231,6 @@ def build_parser() -> argparse.ArgumentParser:
             choices=["auto", "behind", "front"],
             default="auto",
             help="auto: 自動判斷（預設）；behind: 相機在球員身後；front: 相機面對球員",
-        )
-        sp.add_argument(
-            "--serves-only",
-            action="store_true",
-            help="發球練習：只算過頭的揮拍，而且都算發球",
         )
 
     sp = sub.add_parser("demo", help="用合成資料跑一次完整流程")

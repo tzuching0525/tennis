@@ -60,7 +60,12 @@ def test_estimate_view_finds_the_camera_angle(yaw, elev):
 @pytest.mark.parametrize(("yaw", "elev"), [(45, 0), (-70, 0), (90, 30), (30, 40)])
 def test_strokes_seen_from_the_side_or_above_match_the_square_view(yaw, elev):
     seq, _ = make_rally(DEMO_RALLY, seed=2)
-    square = analyze(seq, rules_config(handedness="auto"))
+    # Seen square on, with the same 3D landmarks (the serve rules use 3D speeds).
+    square_on = PoseSequence(
+        seq.keypoints, seq.fps, seq.width, seq.height, world=made_up_world(seq)
+    )
+    square = analyze(square_on, rules_config(handedness="auto"))
+    assert not square.view_corrected
     world = filmed_from(made_up_world(seq), yaw, elev)
     off = PoseSequence(project(world, seq), seq.fps, seq.width, seq.height, world=world)
 

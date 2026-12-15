@@ -148,23 +148,23 @@ def analyze(
         else:
             candidates.append(Candidate(feats, wrist, classify_swing(feats, cfg), None))
 
-    if cfg.serves_only:
-        candidates = [c for c in candidates if c.cls.stroke == "overhead"]
+    candidates = [c for c in candidates if in_picture(shown, c.features.contact_frame, cfg)]
     candidates, sound_check = by_sound(candidates, impacts, cfg)
     candidates, ball_check = by_ball(candidates, balls, shown, cfg)
 
     # The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
     # estimated from the 2D pose and reads low, so only the comparison applies.
+    # Nor are an overhead's and a groundstroke's speeds comparable then: the
+    # serve rules that compare them are left out.
     min_ms = cfg.min_wrist_ms if seq.world is not None else 0.0
+    if seq.world is None:
+        cfg = cfg.with_overrides(serve_routine_ratio=0.0, serve_pause_ratio=0.0)
 
     shots: list[Shot] = []
-    previous: Shot | None = None
     for cand in real_strokes(candidates, cfg, min_ms):
         feats, wrist, cls = cand.features, cand.wrist_ms, cand.cls
         stroke = cls.stroke
-        if stroke == "overhead" and (
-            cfg.serves_only or is_serve(feats.contact_time_s, previous, cfg)
-        ):
+        if stroke == "overhead" and is_serve(feats.contact_time_s, wrist, shots, cfg):
             stroke = "serve"
         shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
         shot.swing_speed_ms = wrist
@@ -175,18 +175,37 @@ def analyze(
         else:
             shot.ball_speed_kmh = ball_speed_kmh(stroke, wrist)
         shots.append(shot)
-        previous = shot
 
     _rate_by_motion(shots)
     return Analysis(shots, motion.orientation, shown, view, corrected, sound_check, ball_check)
 
 
-def is_serve(t: float, previous: Shot | None, cfg: AnalysisConfig) -> bool:
-    """Whether an overhead swing at t is a serve rather than a smash.
+def in_picture(pose: PoseSequence, frame: int, cfg: AnalysisConfig) -> bool:
+    """Whether the player is in the picture at this frame (pose as filmed).
 
-    A serve comes at the start, after a pause, or soon after another serve in
-    serve practice; a smash comes in a rally.
+    Not when the hips are more than cfg.max_off_frame (a share of the picture)
+    outside it: the camera is being picked up, or the player walks out of view.
     """
+    hip = (pose.joint("left_hip")[frame] + pose.joint("right_hip")[frame]) / 2.0
+    x, y = hip[0] / pose.width, hip[1] / pose.height
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return True
+    return max(-x, x - 1.0, -y, y - 1.0) <= cfg.max_off_frame
+
+
+def is_serve(t: float, wrist_ms: float, shots: list[Shot], cfg: AnalysisConfig) -> bool:
+    """Whether an overhead swing at t (wrist speed wrist_ms) is a serve rather than a smash.
+
+    shots: the shots before it. A serve comes at the start, after a pause, or
+    soon after another serve in serve practice; a smash comes in a rally.
+    Swings much slower than this one (cfg.serve_pause_ratio) do not break the
+    pause: landing after the last serve, getting the next ball.
+    """
+    floor = cfg.serve_pause_ratio * min(wrist_ms, MAX_WRIST_MS) if math.isfinite(wrist_ms) else 0.0
+    previous = next(
+        (s for s in reversed(shots) if s.swing_speed_ms is None or not s.swing_speed_ms < floor),
+        None,
+    )
     if previous is None:
         return True
     gap = t - previous.time_s
@@ -269,9 +288,9 @@ def real_strokes(
 
     Dropped: swings slower than min_ms (m/s); those next to a much faster one
     (its preparation or recovery); slower ones shortly before an overhead swing
-    (a serve's toss and take-back); and, by their sound, ones a little before
-    an overhead swing that sound much quieter than it (bouncing the ball before
-    a serve).
+    (a serve's toss and take-back); by their sound, ones a little before an
+    overhead swing that sound much quieter than it (bouncing the ball before a
+    serve); and then the serve's routine (serve_routine).
     """
     speed = [
         min(c.wrist_ms, MAX_WRIST_MS) if math.isfinite(c.wrist_ms) else 0.0 for c in candidates
@@ -298,11 +317,39 @@ def real_strokes(
             and db_i <= db_j - cfg.bounce_quieter_db
         )
 
-    return [
-        c
-        for i, c in enumerate(candidates)
+    kept = [
+        i
+        for i in range(len(candidates))
         if speed[i] >= min_ms and not any(j != i and outdone(i, j) for j in range(len(candidates)))
     ]
+    routine = serve_routine([candidates[i] for i in kept], [speed[i] for i in kept], cfg)
+    return [candidates[i] for n, i in enumerate(kept) if n not in routine]
+
+
+def serve_routine(candidates: list[Candidate], speed: list[float], cfg: AnalysisConfig) -> set[int]:
+    """Indices of the swings that lead up to an overhead swing: a serve's routine.
+
+    Going back from each overhead swing over cfg.serve_routine_s: swings at
+    most cfg.serve_routine_ratio as fast as it (bouncing the ball, the toss,
+    getting ready), until one that is faster or itself overhead (a stroke).
+    """
+    routine: set[int] = set()
+    if not cfg.serve_routine_ratio > 0:
+        return routine
+    for j, cand in enumerate(candidates):
+        if cand.cls.stroke != "overhead":
+            continue
+        t = cand.features.contact_time_s
+        for i in range(j - 1, -1, -1):
+            if t - candidates[i].features.contact_time_s > cfg.serve_routine_s:
+                break
+            if (
+                candidates[i].cls.stroke == "overhead"
+                or speed[i] > cfg.serve_routine_ratio * speed[j]
+            ):
+                break
+            routine.add(i)
+    return routine
 
 
 def _group_key(shot: Shot) -> str:

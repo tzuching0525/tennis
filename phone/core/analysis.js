@@ -58,6 +58,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   wrist_dominance_window_s: 1.0,
   wrist_dominance_ratio: 1.5,
   serve_preparation_s: 2.0,
+  serve_routine_s: 8.0,
+  serve_routine_ratio: 0.5,
+  max_off_frame: 0.2,
   use_sound: false,
   sound_min_heard: 0.7,
   serve_bounce_s: 5.0,
@@ -80,7 +83,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   lob_min_finish_height: 1.2,
   serve_min_gap_s: 4.0,
   serve_after_serve_s: 2.5,
-  serves_only: false, // serve practice: only overhead swings, each a serve
+  serve_pause_ratio: 0.7,
 });
 export const ARM_TRAVEL_WINDOW_S = 0.1; // swing.ARM_TRAVEL_WINDOW_S
 
@@ -909,9 +912,27 @@ export function makeShot(index, stroke, cls, features, cfg = DEFAULT_CONFIG) {
 // loudness as impact_db), and a summary; all of them without impacts, with
 // sound checking off, or unless most of the faster half of the swings come
 // with an impact sound (else the ball is not heard and matches are chance).
-// pipeline.is_serve: an overhead at t is a serve at the start, after a pause,
-// or soon after another serve (serve practice); otherwise it is a smash.
-export function isServe(t, previous, cfg) {
+// pipeline.in_picture: the player is in the picture at this frame (pose as
+// filmed), unless the hips are more than cfg.max_off_frame outside it.
+export function inPicture(pose, frame, cfg) {
+  const { left_hip: lh, right_hip: rh } = pose.joints;
+  const x = (lh.x[frame] + rh.x[frame]) / 2 / pose.width;
+  const y = (lh.y[frame] + rh.y[frame]) / 2 / pose.height;
+  if (!finite(x) || !finite(y)) return true;
+  return Math.max(-x, x - 1, -y, y - 1) <= cfg.max_off_frame;
+}
+
+// pipeline.is_serve: an overhead at t (wrist speed wristMs) is a serve at the
+// start, after a pause, or soon after another serve (serve practice);
+// otherwise it is a smash. shots: the shots before it; those much slower than
+// it (cfg.serve_pause_ratio) do not break the pause.
+export function isServe(t, wristMs, shots, cfg) {
+  const floor = finite(wristMs) ? cfg.serve_pause_ratio * pyMin(wristMs, MAX_WRIST_MS) : 0;
+  let previous = null;
+  for (let k = shots.length - 1; k >= 0; k--) {
+    const v = shots[k].swing_speed_ms;
+    if (v == null || !(v < floor)) { previous = shots[k]; break; }
+  }
   if (!previous) return true;
   const gap = t - previous.time_s;
   return gap >= cfg.serve_min_gap_s || (previous.stroke === 'serve' && gap >= cfg.serve_after_serve_s);
@@ -969,8 +990,8 @@ export function fasterHalfShare(candidates, flags) {
 // impact_db }, in time order) that are strokes. Dropped: swings slower than
 // minMs (m/s); those next to a much faster one (its preparation or recovery);
 // slower ones shortly before an overhead swing (a serve's toss and take-back);
-// and, by their sound, ones a little before an overhead swing that sound much
-// quieter than it (bouncing the ball before a serve).
+// by their sound, ones a little before an overhead swing that sound much
+// quieter than it (bouncing the ball before a serve); then the serve's routine.
 export function realStrokes(candidates, cfg, minMs) {
   const speed = candidates.map((c) => (finite(c.wrist) ? pyMin(c.wrist, MAX_WRIST_MS) : 0));
   const times = candidates.map((c) => c.features.contact_time_s);
@@ -985,8 +1006,31 @@ export function realStrokes(candidates, cfg, minMs) {
     return dbI != null && dbJ != null && dt > 0 && dt <= cfg.serve_bounce_s
       && dbI <= dbJ - cfg.bounce_quieter_db;
   };
-  return candidates.filter((c, i) => speed[i] >= minMs
-    && !candidates.some((_, j) => j !== i && outdone(i, j)));
+  const kept = [];
+  candidates.forEach((c, i) => {
+    if (speed[i] >= minMs && !candidates.some((_, j) => j !== i && outdone(i, j))) kept.push(i);
+  });
+  const routine = serveRoutine(kept.map((i) => candidates[i]), kept.map((i) => speed[i]), cfg);
+  return kept.filter((_, n) => !routine.has(n)).map((i) => candidates[i]);
+}
+
+// pipeline.serve_routine: indices of the swings that lead up to an overhead
+// swing (bouncing the ball, the toss, getting ready): going back over
+// cfg.serve_routine_s, those at most cfg.serve_routine_ratio as fast as it,
+// until one that is faster or itself overhead.
+export function serveRoutine(candidates, speed, cfg) {
+  const routine = new Set();
+  if (!(cfg.serve_routine_ratio > 0)) return routine;
+  candidates.forEach((c, j) => {
+    if (c.cls.stroke !== 'overhead') return;
+    const t = c.features.contact_time_s;
+    for (let i = j - 1; i >= 0; i--) {
+      if (t - candidates[i].features.contact_time_s > cfg.serve_routine_s) break;
+      if (candidates[i].cls.stroke === 'overhead' || speed[i] > cfg.serve_routine_ratio * speed[j]) break;
+      routine.add(i);
+    }
+  });
+  return routine;
 }
 
 // pipeline.analyze. options.orientation fixes the orientation and
@@ -1014,17 +1058,19 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
       candidates.push({ features, wrist, cls: classifySwing(features, cfg), inputs: null });
     }
   }
-  const swings = cfg.serves_only ? candidates.filter((c) => c.cls.stroke === 'overhead') : candidates;
+  const swings = candidates.filter((c) => inPicture(shown, c.features.contact_frame, cfg));
   const heard = bySound(swings, options.impacts, cfg);
   const seen = byBall(heard.candidates, options.balls, shown, cfg);
   // The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
   // estimated from the 2D pose and reads low, so only the comparison applies.
+  // Nor are an overhead's and a groundstroke's speeds comparable then: the
+  // serve rules that compare them are left out.
   const minMs = clean.world ? cfg.min_wrist_ms : 0;
+  if (!clean.world) cfg = { ...cfg, serve_routine_ratio: 0, serve_pause_ratio: 0 };
   const shots = [];
-  let previous = null;
   for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of realStrokes(seen.candidates, cfg, minMs)) {
     let stroke = cls.stroke;
-    if (stroke === 'overhead' && (cfg.serves_only || isServe(features.contact_time_s, previous, cfg))) stroke = 'serve';
+    if (stroke === 'overhead' && isServe(features.contact_time_s, wrist, shots, cfg)) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
     shot.swing_speed_ms = wrist;
     shot.ball_seen = ballSeen ?? null;
@@ -1036,7 +1082,6 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
       shot.ball_speed_kmh = ballSpeedKmh(stroke, wrist);
     }
     shots.push(shot);
-    previous = shot;
   }
   rateByMotion(shots);
   return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected, sound: heard.check, ball: seen.check };

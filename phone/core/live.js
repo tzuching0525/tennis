@@ -3,15 +3,18 @@
 // Every half second the last WINDOW_S seconds of poses are put on an even
 // time grid and analysed like a video. A swing is reported once it is
 // FINAL_DELAY_S old: by then its follow-through and the checks that look
-// after it (recovery, a stronger swing right after) are in the window.
+// after it (recovery, a stronger swing right after) are in the window. Once
+// the session has had serves, a much slower swing waits longer (up to the
+// config's serve_routine_s): it may be the ball bounced before the next serve,
+// which the serve rules out when it comes.
 
 import {
-  analyze, cleanPose, DEFAULT_CONFIG, detectOrientation, estimateView, isServe, labelKey, needsCorrection,
-  rateByMotion, resample, shotLabel, standardView,
+  analyze, cleanPose, DEFAULT_CONFIG, detectOrientation, estimateView, isServe, labelKey, MAX_WRIST_MS,
+  needsCorrection, rateByMotion, resample, shotLabel, standardView,
 } from './analysis.js';
 
 export const ANALYSIS_FPS = 30; // the grid the poses are put on
-export const WINDOW_S = 10;
+export const WINDOW_S = 12; // the serve routine (8 s) plus MIN_HISTORY_S, and some
 export const UPDATE_EVERY_S = 0.5;
 export const FINAL_DELAY_S = 1.6;
 export const MIN_HISTORY_S = 3; // before a swing, so the preparation check has data
@@ -70,14 +73,33 @@ export class LiveAnalyzer {
     if (seq.n < ANALYSIS_FPS) return [];
     const result = analyze(seq, this.cfg, { orientation: this.orientation, view: this.view });
     const fresh = [];
+    const serveSpeed = this.serveSpeed();
+    const waiting = []; // slower swings that may be a serve's routine
     for (const shot of result.shots) {
       const t = t0 + shot.features.contact_frame / ANALYSIS_FPS;
       const settled = flush || now - t >= FINAL_DELAY_S;
       const history = t - t0 >= MIN_HISTORY_S || t0 === this.start;
       if (!settled || !history || t <= this.lastFinal + 0.5) continue;
+      const overhead = shot.stroke === 'serve' || shot.stroke === 'overhead';
+      if (!flush && !overhead && serveSpeed !== null && now - t < this.cfg.serve_routine_s
+          && !(shot.swing_speed_ms > this.cfg.serve_routine_ratio * serveSpeed)) {
+        waiting.push([shot, t]);
+        continue;
+      }
+      // A later swing that counts: those before it were not leading up to a serve.
+      for (const [w, tw] of waiting) fresh.push(this.finalize(w, tw, seq));
+      waiting.length = 0;
       fresh.push(this.finalize(shot, t, seq));
     }
     return fresh;
+  }
+
+  // The session's typical serve (or smash) wrist speed, or null before the first.
+  serveSpeed() {
+    const v = this.shots.filter((s) => s.stroke === 'serve' || s.stroke === 'overhead')
+      .map((s) => s.swing_speed_ms).filter(Number.isFinite).map((x) => Math.min(x, MAX_WRIST_MS))
+      .sort((a, b) => a - b);
+    return v.length ? v[Math.floor(v.length / 2)] : null;
   }
 
   // Stop: report the swings still waiting for their follow-through.
@@ -91,10 +113,9 @@ export class LiveAnalyzer {
   }
 
   finalize(shot, t, seq) {
-    const previous = this.shots[this.shots.length - 1];
     if (shot.stroke === 'serve' || shot.stroke === 'overhead') {
       // pipeline.analyze's rule, over the whole session rather than the window.
-      relabel(shot, isServe(t, previous, this.cfg) ? 'serve' : 'overhead');
+      relabel(shot, isServe(t, shot.swing_speed_ms, this.shots, this.cfg) ? 'serve' : 'overhead');
     }
     shot.index = this.shots.length;
     shot.time_s = t;

@@ -1,9 +1,12 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from tennis_ai.classify import shot_label
+from tennis_ai.config import AnalysisConfig
 from tennis_ai.evaluation import TruthShot, evaluate
-from tennis_ai.pipeline import analyze_pose
+from tennis_ai.pipeline import analyze_pose, in_picture, is_serve, serve_routine
 from tennis_ai.pose import PoseSequence
 from tennis_ai.swing import detect_orientation
 from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally, rules_config
@@ -85,21 +88,56 @@ def test_overheads_in_serve_practice_are_serves():
     assert [s.stroke for s in analyze_pose(seq, alone)] == ["serve", "overhead", "overhead"]
 
 
-def test_serve_practice_mode_keeps_only_overheads_as_serves():
-    """With serves_only, other swings (bouncing the ball, walking) are not shots and
-    every overhead is a serve, even right after another swing."""
-    specs = [
-        SwingSpec("groundstroke", "forehand", "slice"),
-        SwingSpec("overhead"),
-        SwingSpec("groundstroke", "backhand", "slice"),
-        SwingSpec("overhead"),
+def _swing(t: float, stroke: str, speed: float = 8.0) -> SimpleNamespace:
+    """What serve_routine and is_serve look at, of a candidate or a shot."""
+    return SimpleNamespace(
+        features=SimpleNamespace(contact_time_s=t),
+        cls=SimpleNamespace(stroke=stroke),
+        time_s=t,
+        stroke=stroke,
+        swing_speed_ms=speed,
+    )
+
+
+def test_the_routine_before_a_serve_is_not_strokes():
+    """Bouncing the ball and getting ready: slower swings leading up to an overhead."""
+    cfg = AnalysisConfig()
+    swings = [
+        _swing(0.0, "groundstroke", 9.0),  # a stroke: faster than half the serve
+        _swing(2.0, "groundstroke", 3.0),
+        _swing(5.0, "volley", 4.0),
+        _swing(7.0, "overhead", 10.0),
+        _swing(16.0, "groundstroke", 2.0),  # more than 8 s before the next serve
+        _swing(25.0, "overhead", 10.0),
     ]
-    seq, times = make_rally(specs, interval_s=3.0)
-    cfg = rules_config()
-    assert [s.stroke for s in analyze_pose(seq, cfg)] == ["groundstroke", "overhead"] * 2
-    shots = analyze_pose(seq, cfg.with_overrides(serves_only=True))
-    assert [s.stroke for s in shots] == ["serve", "serve"]
-    assert [s.time_s for s in shots] == pytest.approx([times[1], times[3]], abs=0.1)
+    speed = [c.swing_speed_ms for c in swings]
+    assert serve_routine(swings, speed, cfg) == {1, 2}
+    # Going back stops at a faster swing or another overhead.
+    assert serve_routine(swings[:4], [3.0, 9.0, 4.0, 10.0], cfg) == {2}
+    assert (
+        serve_routine(swings[2:4], [4.0, 10.0], cfg.with_overrides(serve_routine_ratio=0.3))
+        == set()
+    )
+
+
+def test_slower_swings_do_not_break_the_pause_before_a_serve():
+    cfg = AnalysisConfig()
+    serve = _swing(0.0, "serve", 10.0)
+    landing = _swing(2.0, "groundstroke", 5.0)  # the landing after the serve
+    assert is_serve(3.0, 10.0, [serve, landing], cfg)
+    assert not is_serve(3.0, 10.0, [serve, _swing(2.0, "groundstroke", 8.0)], cfg)  # a rally
+    assert not is_serve(3.0, 10.0, [serve, landing], cfg.with_overrides(serve_pause_ratio=0.0))
+    assert is_serve(1.0, float("nan"), [], cfg)
+
+
+def test_a_player_outside_the_picture_is_not_swinging():
+    keypoints = np.full((3, 33, 2), np.nan)
+    for frame, x in enumerate((500.0, -100.0, -300.0)):  # hips at x / 1000 of the width
+        keypoints[frame, [23, 24]] = [x, 400.0]
+    seq = PoseSequence(keypoints, 30.0, 1000, 800)
+    cfg = AnalysisConfig()
+    assert [in_picture(seq, f, cfg) for f in range(3)] == [True, True, False]
+    assert in_picture(PoseSequence(np.full((1, 33, 2), np.nan), 30.0, 1000, 800), 0, cfg)
 
 
 def test_wrong_handedness_swaps_forehand_and_backhand():

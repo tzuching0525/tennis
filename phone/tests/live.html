@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>live</title>
+</head>
+<body>
+<!-- core/live.js fed recorded poses frame by frame, as from the camera. The
+     cases come from /live-cases.json on the same server. Used by
+     tests/test_phone_live.py. -->
+<pre id="report">running</pre>
+<script type="module">
+import { DEFAULT_CONFIG, JOINT_NAMES } from '../core/analysis.js';
+import { LiveAnalyzer } from '../core/live.js';
+
+const report = {};
+try {
+  const cases = await (await fetch('/live-cases.json')).json();
+  for (const c of cases) {
+    const at = JOINT_NAMES.map((name) => c.joints.indexOf(name));
+    const pick = (values, dims) => Float32Array.from(at.flatMap((k) => values.slice(dims * k, dims * k + dims)));
+    let now = 0;
+    const reported = []; // [contact time, stroke, time it was reported]
+    const live = new LiveAnalyzer({
+      cfg: { ...DEFAULT_CONFIG, ...c.config },
+      width: c.width,
+      height: c.height,
+      onShot: (shot) => reported.push([shot.time_s, shot.stroke, now, shot.swing_speed_ms]),
+    });
+    for (const [t, pts, world] of c.frames) {
+      now = t;
+      live.push(t, pick(pts, 2), world ? pick(world, 3) : null);
+    }
+    live.finish(now);
+    report[c.name] = reported;
+  }
+} catch (e) {
+  report.error = String(e && e.stack || e);
+}
+document.getElementById('report').textContent = JSON.stringify(report);
+document.title = 'done';
+</script>
+</body>
+</html>

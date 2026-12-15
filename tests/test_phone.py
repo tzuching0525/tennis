@@ -125,7 +125,10 @@ def fixture_case(
                 "use_sound": cfg.use_sound,
                 "use_ball": cfg.use_ball,
                 "ball_min_seen": cfg.ball_min_seen,
-                "serves_only": cfg.serves_only,
+                "serve_routine_s": cfg.serve_routine_s,
+                "serve_routine_ratio": cfg.serve_routine_ratio,
+                "max_off_frame": cfg.max_off_frame,
+                "serve_pause_ratio": cfg.serve_pause_ratio,
             },
             "expected": {
                 "orientation": {
@@ -293,8 +296,21 @@ def _synthetic_cases() -> list[dict]:
     cases.append(fixture_case("serve-practice-sound", seq, on, practice))
     served = make_ball_frames(seq, contacts[1::2])
     cases.append(fixture_case("serve-practice-ball", seq, AnalysisConfig(), balls=served))
-    # Serve practice: only the overheads count, each a serve.
-    cases.append(fixture_case("serves-only", seq, AnalysisConfig(serves_only=True)))
+    # The swings before the overheads as a serve's routine (here even though
+    # they are as fast: the ratio is raised so the rule is exercised).
+    cases.append(fixture_case("serve-routine", seq, AnalysisConfig(serve_routine_ratio=2.0)))
+    # A slower swing between two overheads does or does not break the pause
+    # before a serve.
+    seq = with_world(make_rally([SwingSpec("serve"), *bounces[:2]], seed=5)[0], 0)
+    cases.append(fixture_case("serve-pause", seq, AnalysisConfig(serve_pause_ratio=3.0)))
+    cases.append(fixture_case("serve-no-pause", seq, AnalysisConfig(serve_pause_ratio=0.0)))
+    # The player walks out of the picture: the swings with the hips well
+    # outside it are dropped.
+    seq, _ = make_rally(DEMO_RALLY, seed=2)
+    walked = seq.keypoints.copy()
+    walked[..., 0] += np.linspace(0.0, 1.0, seq.num_frames)[:, None] * seq.width
+    walked = PoseSequence(walked, seq.fps, seq.width, seq.height)
+    cases.append(fixture_case("off-frame", walked, AnalysisConfig()))
     seq, _ = make_rally(DEMO_RALLY, seed=2)
     turned = _turned_balls(seq, hit)
     cases.append(fixture_case("ball-turned", seq, AnalysisConfig(), balls=turned))
@@ -627,8 +643,11 @@ def test_phone_matches_python(tmp_path):
     assert seen["ball-still"]["confirmed"] == 0 and seen["ball-off"] is None
     flags = [s["ball_seen"] for c in cases if c["balls"] for s in c["expected"]["shots"]]
     assert True in flags and False in flags and None in [s["ball_seen"] for s in shots_of(cases)]
-    only = next(c for c in cases if c["name"] == "serves-only")
-    assert [s["stroke"] for s in only["expected"]["shots"]] == ["serve"] * 3
+    strokes = {c["name"]: [s["stroke"] for s in c["expected"]["shots"]] for c in cases}
+    assert strokes["serve-routine"] == ["serve"] * 3
+    assert strokes["serve-pause"] == ["serve", "groundstroke", "serve"]
+    assert strokes["serve-no-pause"] == ["serve", "groundstroke", "overhead"]
+    assert 0 < len(strokes["off-frame"]) < len(strokes["sound-off"])
     practice = next(c for c in cases if c["name"] == "serve-practice-ball")
     assert [s["stroke"] for s in practice["expected"]["shots"]] == ["serve"] * 3
     # The sound cases confirm some swings, ignore unrelated sounds, and drop
@@ -649,7 +668,9 @@ def test_phone_matches_python(tmp_path):
         "3d-yaw55-auto-rules": True,
         "serve-practice-sound": False,
         "serve-practice-ball": False,
-        "serves-only": False,
+        "serve-routine": False,
+        "serve-pause": False,
+        "serve-no-pause": False,
         "serve-preparation-learned": False,
         "serve-preparation-rules": False,
     }

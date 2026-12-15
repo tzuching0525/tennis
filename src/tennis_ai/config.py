@@ -69,9 +69,17 @@ class AnalysisConfig:
     # serve's toss or take-back. On THETIS serves it removed 45% of the extra
     # detections; in real play it dropped another 0.6% of strokes.
     serve_preparation_s: float = 2.0
-    # Serve practice: only overhead swings count, and each is a serve. Bouncing
-    # the ball, walking and picking balls up move the wrist like a groundstroke.
-    serves_only: bool = False
+    # The routine before a serve (bouncing the ball, the toss, getting ready):
+    # swings at most this share as fast (3D wrist speed) as an overhead swing,
+    # in the serve_routine_s before it with nothing faster in between, are not
+    # strokes. With max_off_frame below, in serve practice (pro videos and two
+    # of the user's) it cut the extra detections from 64 to 26; in real play it
+    # dropped 0.6% of strokes.
+    serve_routine_s: float = 8.0
+    serve_routine_ratio: float = 0.5
+    # A swing while the hips are this far (a share of the picture) outside the
+    # picture is the camera being picked up or the player walking out of view.
+    max_off_frame: float = 0.2
     # Keep only swings that come with the sound of the ball on the strings, when
     # the video has a soundtrack where some swing does (sound.py). Off by
     # default: bouncing the ball on the strings before a serve sounds the same.
@@ -118,6 +126,11 @@ class AnalysisConfig:
     # In serve practice the serves come every 3 to 5 s: an overhead this long
     # after a serve is the next serve.
     serve_after_serve_s: float = 2.5
+    # Swings at most this share as fast as the overhead one do not break the
+    # pause before a serve (landing after the last serve, getting the next
+    # ball). Pro serve practice: serves called serves 31 -> 43 of 44; real play:
+    # 96 -> 98 of 107 serves, but 4 instead of 2 of 14 smashes called serves.
+    serve_pause_ratio: float = 0.7
 
     def with_overrides(self, **overrides: object) -> AnalysisConfig:
         """Return a copy with the given (non-None) fields replaced."""
