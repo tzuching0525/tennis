@@ -25,6 +25,7 @@ def test_model_file_matches_the_inputs():
         assert all(0 <= i < len(learned.INPUTS) for i in part["use"])
         assert all(sd > 0 for sd in part["sd"])
     assert m["kind"]["classes"] == ["groundstroke", "volley", "overhead"]
+    assert m["slice"]["classes"] == ["drive", "slice"] and 0.5 <= m["slice"]["threshold"] < 1
 
 
 def test_phone_copy_is_up_to_date():

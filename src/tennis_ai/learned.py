@@ -11,8 +11,9 @@ phone/core/learned-model.js).
 
 Ball speed this way is a typical speed for a swing like this one: on held-out
 videos it is off by about 17 km/h on average, and it tells fast from slow
-shots of the same type only roughly. Measuring a shot's real speed needs the
-ball tracked (see README).
+shots of the same type only roughly; measuring a shot's real speed needs the
+ball tracked (see README). Slice is the weakest call: on held-out real play
+about 4 in 10 of the shots called slice were slices.
 """
 
 from __future__ import annotations
@@ -169,7 +170,8 @@ def classify(x: list[float]) -> StrokeClass:
 
     "overhead" means an overhead swing (the pipeline calls it a serve after a
     pause). Groundstrokes are slice or topspin: the motion does not tell flat
-    from topspin (a model of it did worse than always saying topspin).
+    from topspin (a model of it did worse than always saying topspin). Slice
+    only from the model's threshold on: few real-play groundstrokes are slices.
     """
     kind, p_kind = _best(probabilities("kind", x))
     if kind == "overhead":
@@ -178,7 +180,10 @@ def classify(x: list[float]) -> StrokeClass:
     if kind == "volley":
         return StrokeClass("volley", side, None, min(p_kind, p_side))
     p_slice = probabilities("slice", x)["slice"]
-    spin, p_spin = ("slice", p_slice) if p_slice >= 0.5 else ("topspin", 1.0 - p_slice)
+    if p_slice >= model()["slice"]["threshold"]:
+        spin, p_spin = "slice", p_slice
+    else:
+        spin, p_spin = "topspin", 1.0 - p_slice
     return StrokeClass("groundstroke", side, spin, min(p_kind, p_side, p_spin))
 
 

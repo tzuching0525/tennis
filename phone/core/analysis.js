@@ -816,7 +816,7 @@ export function classifyLearned(x) {
   const [side, pSide] = best(learnedProbabilities('side', x));
   if (kind === 'volley') return { stroke: 'volley', side, spin: null, confidence: pyMin(pKind, pSide) };
   const pSlice = learnedProbabilities('slice', x).slice;
-  const [spin, pSpin] = pSlice >= 0.5 ? ['slice', pSlice] : ['topspin', 1 - pSlice];
+  const [spin, pSpin] = pSlice >= MODEL.slice.threshold ? ['slice', pSlice] : ['topspin', 1 - pSlice];
   return { stroke: 'groundstroke', side, spin, confidence: pyMin(pyMin(pKind, pSide), pSpin) };
 }
 
