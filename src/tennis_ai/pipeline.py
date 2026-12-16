@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -117,6 +118,7 @@ def analyze(
     impacts: list[sound.Impact] | None = None,
     hits: list[float] | None = None,
     others: list[float] | None = None,
+    far: bool = False,
 ) -> Analysis:
     """Shots plus what the display needs: the detected orientation and the cleaned pose.
 
@@ -129,8 +131,19 @@ def analyze(
     swings are not.
     others: with hits, when someone else sent the ball (or it came back from
     someone not followed): an overhead within IN_PLAY_S after it is no serve.
+    The learned stroke type also sees how long after it a shot came, and,
+    unless far (the person is on the far side), where the person was
+    (learned.CONTEXT_INPUTS).
     """
     cfg = cfg or AnalysisConfig()
+    raw, usual = seq, None if far else learned.usual_place(seq.keypoints)
+
+    def context(frame: int, t: float) -> tuple[float, ...]:
+        return (
+            *learned.toward_net(raw.keypoints, frame, raw.fps, usual),
+            learned.since_opponent(t, hits or [], others or []),
+        )
+
     view = estimate_view(seq.world) if cfg.view_correction != "off" else None
     corrected = view is not None and (
         cfg.view_correction == "on"
@@ -145,7 +158,7 @@ def analyze(
 
     candidates: list[Candidate] = []
     for contact in detect_swings(motion, cfg):
-        cand = _candidate(seq, motion, contact, cfg)
+        cand = _candidate(seq, motion, contact, cfg, context)
         if cand.features.path_length >= cfg.min_swing_path:
             candidates.append(cand)
     candidates = [c for c in candidates if in_picture(shown, c.features.contact_frame, cfg)]
@@ -161,7 +174,7 @@ def analyze(
     if hits is None:
         strokes = real_strokes(candidates, cfg, min_ms)
     else:
-        strokes = from_ball(candidates, hits, seq, motion, cfg)
+        strokes = from_ball(candidates, hits, seq, motion, cfg, context)
 
     shots: list[Shot] = []
     for cand in strokes:
@@ -185,15 +198,25 @@ def analyze(
     return Analysis(shots, motion.orientation, shown, view, corrected, sound_check, None)
 
 
+Context = Callable[[int, float], tuple[float, ...]]  # (frame, time) -> learned.CONTEXT_INPUTS
+
+
 def _candidate(
-    seq: PoseSequence, motion: BodyMotion, contact: int, cfg: AnalysisConfig
+    seq: PoseSequence,
+    motion: BodyMotion,
+    contact: int,
+    cfg: AnalysisConfig,
+    context: Context | None = None,
 ) -> Candidate:
     """The swing with contact at frame contact, classified."""
     feats = extract_features(motion, contact, cfg)
     wrist = wrist_speed_ms(seq, motion.orientation, feats, cfg)
     if cfg.classifier == "learned":
         x = learned.inputs(
-            feats, learned.wrists_at_contact(seq, motion.orientation, feats, wrist, cfg)
+            feats,
+            learned.wrists_at_contact(seq, motion.orientation, feats, wrist, cfg),
+            learned.hands_at(motion, feats),
+            context(feats.contact_frame, feats.contact_time_s) if context else learned.NOWHERE,
         )
         return Candidate(feats, wrist, learned.classify(x), x)
     return Candidate(feats, wrist, classify_swing(feats, cfg), None)
@@ -205,10 +228,12 @@ def from_ball(
     seq: PoseSequence,
     motion: BodyMotion,
     cfg: AnalysisConfig,
+    context: Context | None = None,
 ) -> list[Candidate]:
     """One stroke per time the ball was sent away (hits, s), at that time: the
     nearest swing within cfg.ball_swing_s, else one made at the fastest
-    movement of the hands within that (or at that time if it is not known)."""
+    movement of the hands within that (or at that time if it is not known).
+    With the learned models it is classified again as at that time (context)."""
     out: list[Candidate] = []
     free = list(candidates)
     for t in sorted(hits):
@@ -224,7 +249,11 @@ def from_ball(
             window = np.nan_to_num(speed[lo:hi], nan=0.0)
             if hi > lo and window.max() > 0:
                 frame = lo + int(np.argmax(window))
-            cand = _candidate(seq, motion, frame, cfg)
+            cand = _candidate(seq, motion, frame, cfg, context)
+        if cand.inputs is not None and context:
+            x = cand.inputs[: -len(learned.CONTEXT_INPUTS)]
+            x += context(cand.features.contact_frame, t)
+            cand = replace(cand, cls=learned.classify(x), inputs=x)
         frame = min(max(round(t * seq.fps), 0), seq.num_frames - 1)
         feats = replace(cand.features, contact_time_s=t, contact_frame=frame)
         out.append(replace(cand, features=feats, ball_seen=True))
@@ -251,7 +280,8 @@ def analyze_people(
     back: the times are in .ball["back"] (ball.Rally.came_back).
     """
     cfg = cfg or AnalysisConfig()
-    by_motion = [analyze(seq, cfg, impacts) for seq in people]
+    far = learned.far_side([learned.usual_place(seq.keypoints) for seq in people])
+    by_motion = [analyze(seq, cfg, impacts, far=far[k]) for k, seq in enumerate(people)]
     frames = next((seq.balls for seq in people if seq.balls is not None), None)
     if frames is None or not cfg.use_ball:
         return _one_hit(by_motion, cfg)
@@ -290,6 +320,7 @@ def analyze_people(
                 impacts,
                 [t for t, p, _ in counted if p == k],
                 [t for t, p, _ in counted if p != k] + check["back"],
+                far[k],
             ),
             ball=check,
         )

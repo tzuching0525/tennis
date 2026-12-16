@@ -1,11 +1,12 @@
 """Where the ball is, who sent it away, and shots counted from it (ball.py, analyze_people)."""
 
+import math
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from tennis_ai import ball
+from tennis_ai import ball, learned
 from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import analyze, analyze_people
 from tennis_ai.pose import LANDMARKS, PoseSequence
@@ -319,8 +320,15 @@ def test_shots_are_counted_from_the_ball():
     assert all(s.ball_seen for s in result.shots)
     check = {"hits": len(hit), "swings": len(contacts), "with_swing": 1.0, "used": True}
     assert {k: result.ball[k] for k in check} == check
-    want = [s.label() for s in analyze(seq, AnalysisConfig()).shots[2:]]
-    assert [s.label() for s in result.shots] == want
+    # The same swings, said to be the same strokes (the rules: the learned
+    # stroke type also sees when the ball came back, below).
+    rules = AnalysisConfig(classifier="rules")
+    want = [s.label() for s in analyze(seq, rules).shots[2:]]
+    assert [s.label() for s in analyze_people([seq], rules)[0].shots] == want
+    mine = [s.time_s for s in result.shots]
+    since = [s.model_inputs[-1] for s in result.shots]
+    want = [learned.since_opponent(t, mine, result.ball["back"]) for t in mine]
+    assert since == pytest.approx(want, nan_ok=True) and any(math.isfinite(v) for v in since)
     # The ball comes down to the racket before each hit (from the toss, 0.3 s):
     # where it is seen long enough, between two hits at most RALLY_S apart,
     # someone sent it back.

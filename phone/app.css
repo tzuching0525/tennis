@@ -54,6 +54,7 @@ main { padding: 12px 12px 24px; max-width: 900px; margin: 0 auto; }
 }
 .card h2 { margin: 0 0 8px; font-size: 1rem; }
 .tip { color: var(--muted); font-size: 0.88rem; margin: 8px 2px; }
+.update { display: block; width: 100%; border-radius: 0; border: 0; background: var(--ball); color: var(--text); font-weight: 600; }
 .warn { background: var(--warn-bg); border-radius: 10px; padding: 8px 12px; font-size: 0.88rem; }
 .error { background: var(--bad-bg); color: var(--bad); border-radius: 10px; padding: 8px 12px; font-size: 0.9rem; }
 

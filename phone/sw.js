@@ -1,9 +1,11 @@
 // Offline support. The app's own files: network first (so an update shows up
-// as soon as there is a connection), the saved copy when offline. The pose
+// as soon as there is a connection), the saved copy when offline; the server
+// is asked every time whether a file changed (GitHub Pages lets a browser keep
+// a file 10 minutes without asking, which hid an update). The pose
 // model and MediaPipe's code from the CDN: saved on first use, then served
 // from the phone (they are large and their URLs are versioned).
 
-const VERSION = 'tennis-phone-v12';
+const VERSION = 'tennis-phone-v13'; // app.js APP_VERSION is the number
 const APP_FILES = [
   './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest',
   'core/analysis.js', 'core/learned-model.js', 'core/live.js', 'core/pose-engine.js', 'core/scoring.js',
@@ -12,8 +14,13 @@ const APP_FILES = [
 ];
 const CDN_HOSTS = ['cdn.jsdelivr.net', 'storage.googleapis.com'];
 
+// The request, asking the server whether the file changed ("not modified" is quick).
+function checked(req) {
+  try { return new Request(req, { cache: 'no-cache' }); } catch { return req; }
+}
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(VERSION).then((c) => c.addAll(APP_FILES)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(VERSION).then((c) => c.addAll(APP_FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
@@ -40,7 +47,7 @@ self.addEventListener('fetch', (event) => {
     );
   } else if (url.origin === self.location.origin) {
     event.respondWith(
-      fetch(req).then((res) => {
+      fetch(checked(req)).then((res) => {
         if (res.ok && !url.search) {
           const copy = res.clone();
           caches.open(VERSION).then((c) => c.put(req, copy));

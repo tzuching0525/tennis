@@ -41,7 +41,7 @@ export const SKELETON_EDGES = [
 export const DEFAULT_CONFIG = Object.freeze({
   handedness: 'auto', // 'auto' | 'right' | 'left' (as the pose model labels the arms)
   camera_view: 'auto', // 'auto' | 'behind' | 'front'
-  view_correction: 'auto', // 'auto' | 'on' | 'off' (view.py)
+  view_correction: 'off', // 'auto' | 'on' | 'off' (view.py; config.py says why off)
   view_min_side_on_deg: 20.0,
   view_min_elev_deg: 15.0,
   max_gap_s: 0.25,
@@ -764,8 +764,89 @@ export const SWING_INPUTS = Object.freeze([
 export const WRIST_INPUTS = Object.freeze([
   'wrist_ms', 'other_hand', 'racket_wrist_ms', 'other_wrist_ms', 'log_wrist_ratio', 'wrist_gap_m',
 ]);
-export const LEARNED_INPUTS = Object.freeze([...SWING_INPUTS, ...WRIST_INPUTS]);
+// learned.HAND_INPUTS: where both wrists are at the swing's start, contact, end.
+export const HAND_INPUTS = Object.freeze([
+  'racket_x_start', 'racket_x_contact', 'racket_x_end', 'other_x_start', 'other_x_contact', 'other_x_end',
+]);
+// learned.CONTEXT_INPUTS: where the player is and when the opponent hit.
+export const CONTEXT_INPUTS = Object.freeze(['net_up', 'net_smaller', 'since_opponent_s']);
+export const LEARNED_INPUTS = Object.freeze([...SWING_INPUTS, ...WRIST_INPUTS, ...HAND_INPUTS, ...CONTEXT_INPUTS]);
 const WRIST_CAP_MS = 14.0;
+const USUAL_SHARE = 0.2;
+const USUAL_MIN_FRAMES = 15;
+const PLACE_WINDOW_S = 0.1;
+const SINCE_MAX_S = 4.0;
+const OWN_HIT_S = 0.8;
+const FAR_SHARE = 0.5;
+const NOWHERE = Object.freeze([NaN, NaN, NaN]);
+
+// learned.hands_at
+export function handsAt(motion, f) {
+  const frames = [f.start_frame, f.contact_frame, f.end_frame];
+  return [motion.dominant, motion.other].flatMap((w) => frames.map((i) => w.x[i]));
+}
+
+// learned._hips_and_torso: the hips' height and the torso length, frames lo..hi-1.
+function hipsAndTorso(seq, lo = 0, hi = seq.n) {
+  const j = seq.joints;
+  const y = []; const torso = [];
+  for (let i = lo; i < hi; i++) {
+    const sx = (j.left_shoulder.x[i] + j.right_shoulder.x[i]) / 2;
+    const sy = (j.left_shoulder.y[i] + j.right_shoulder.y[i]) / 2;
+    const hx = (j.left_hip.x[i] + j.right_hip.x[i]) / 2;
+    const hy = (j.left_hip.y[i] + j.right_hip.y[i]) / 2;
+    const dx = sx - hx; const dy = sy - hy;
+    y.push(hy);
+    torso.push(Math.sqrt(dx * dx + dy * dy));
+  }
+  return [y, torso];
+}
+
+// The frames with both known (and a torso).
+function placed(y, torso) {
+  const out = [];
+  y.forEach((v, i) => { if (finite(v) && finite(torso[i]) && torso[i] > 0) out.push(i); });
+  return out;
+}
+
+// learned.usual_place: { hip_y, torso } where the person usually stands, or null.
+export function usualPlace(seq) {
+  const [y, torso] = hipsAndTorso(seq);
+  const ok = placed(y, torso);
+  if (ok.length < USUAL_MIN_FRAMES) return null;
+  const cut = nanPercentile(ok.map((i) => y[i]), 100 * (1 - USUAL_SHARE));
+  const low = ok.filter((i) => y[i] >= cut);
+  return { hip_y: nanMedian(low.map((i) => y[i])), torso: nanMedian(low.map((i) => torso[i])) };
+}
+
+// learned.toward_net: [torso lengths up the picture, log of how much smaller].
+export function towardNet(seq, frame, usual) {
+  if (!usual) return [NaN, NaN];
+  const k = Math.max(1, pyRound(PLACE_WINDOW_S * seq.fps));
+  const [y, torso] = hipsAndTorso(seq, Math.max(0, frame - k), Math.min(seq.n, frame + k + 1));
+  const ok = placed(y, torso);
+  if (!ok.length) return [NaN, NaN];
+  return [
+    (usual.hip_y - nanMedian(ok.map((i) => y[i]))) / usual.torso,
+    Math.log(usual.torso / nanMedian(ok.map((i) => torso[i]))),
+  ];
+}
+
+// learned.since_opponent
+export function sinceOpponent(t, mine, others) {
+  const before = others.filter((o) => o < t);
+  if (!before.length) return NaN;
+  const last = Math.max(...before);
+  if (t - last > SINCE_MAX_S || mine.some((h) => last < h && h < t - OWN_HIT_S)) return NaN;
+  return t - last;
+}
+
+// learned.far_side: true for those on the far side of the court, from where
+// each person usually stands (usualPlace, or null).
+export function farSide(usual) {
+  const top = nanMax(usual.map((u) => (u ? u.torso : NaN)));
+  return usual.map((u) => !!u && u.torso < FAR_SHARE * top);
+}
 
 // learned.wrists_at_contact. pose: after cleanPose (and the view correction).
 export function wristsAtContact(pose, orientation, features, hittingMs, cfg = DEFAULT_CONFIG) {
@@ -784,13 +865,14 @@ export function wristsAtContact(pose, orientation, features, hittingMs, cfg = DE
   };
 }
 
-// learned.inputs: in LEARNED_INPUTS order, NaN where unknown.
-export function learnedInputs(f, w) {
+// learned.inputs: in LEARNED_INPUTS order, NaN where unknown; hands: handsAt;
+// context: the CONTEXT_INPUTS (towardNet, sinceOpponent).
+export function learnedInputs(f, w, hands = HAND_INPUTS.map(() => NaN), context = NOWHERE) {
   const x = SWING_INPUTS.map((name) => Number(f[name]));
   const hitting = finite(w.hitting_ms) ? pyMin(w.hitting_ms, WRIST_CAP_MS) : NaN;
   const ratio = finite(w.racket_ms) && finite(w.other_ms)
     ? Math.log(Math.max(w.racket_ms, 0.1) / Math.max(w.other_ms, 0.1)) : 0;
-  x.push(hitting, f.hitting_wrist === 'other' ? 1 : 0, w.racket_ms, w.other_ms, ratio, w.gap_m);
+  x.push(hitting, f.hitting_wrist === 'other' ? 1 : 0, w.racket_ms, w.other_ms, ratio, w.gap_m, ...hands, ...context);
   return x;
 }
 
@@ -805,17 +887,33 @@ function dot(z, w) {
   return total;
 }
 
-// Class probabilities of one classifier ('kind', 'side' or 'slice').
-export function learnedProbabilities(name, x) {
-  const m = MODEL[name];
-  const z = standardised(m, x);
-  const scores = m.W.map((col, c) => m.b[c] + dot(z, col));
+function softmax(scores) {
   const top = Math.max(...scores);
   const e = scores.map((s) => Math.exp(s - top));
   let total = 0;
   for (const v of e) total += v;
+  return e.map((v) => v / total);
+}
+
+const linear = (W, b, z) => W.map((row, i) => b[i] + dot(z, row));
+
+// Class probabilities of one classifier ('kind', 'side' or 'slice'): the
+// softmax of linear scores, or the mean of those of small networks.
+export function learnedProbabilities(name, x) {
+  const m = MODEL[name];
+  const z = standardised(m, x);
+  let p;
+  if (m.nets) {
+    p = m.classes.map(() => 0);
+    for (const net of m.nets) {
+      const hidden = linear(net.W1, net.b1, z).map(Math.tanh);
+      softmax(linear(net.W2, net.b2, hidden)).forEach((v, k) => { p[k] += v / m.nets.length; });
+    }
+  } else {
+    p = softmax(linear(m.W, m.b, z));
+  }
   const out = {};
-  m.classes.forEach((c, i) => { out[c] = e[i] / total; });
+  m.classes.forEach((c, i) => { out[c] = p[i]; });
   return out;
 }
 
@@ -834,7 +932,9 @@ function best(p) {
 
 // learned.classify
 export function classifyLearned(x) {
-  const [kind, pKind] = best(learnedProbabilities('kind', x));
+  const p = learnedProbabilities('kind', x);
+  const [kind, pKind] = p.volley >= MODEL.kind.volley_threshold ? ['volley', p.volley]
+    : best({ groundstroke: p.groundstroke, overhead: p.overhead });
   if (kind === 'overhead') return { stroke: 'overhead', side: null, spin: null, confidence: pKind };
   const [side, pSide] = best(learnedProbabilities('side', x));
   if (kind === 'volley') return { stroke: 'volley', side, spin: null, confidence: pyMin(pKind, pSide) };
@@ -858,7 +958,7 @@ export function explainLearned(x, cfg = DEFAULT_CONFIG) {
     lines.push(`旋轉：${pct(learnedProbabilities('slice', x), { slice: '切削', drive: '上旋／平擊' })}`
       + '（平擊和上旋從動作分不出來，一律記上旋）');
   }
-  lines.push('球速：從揮拍動作估計同類擊球的一般球速（平均差約 17 km/h），不是量到的球速');
+  lines.push('球速：從揮拍動作估計同類擊球的一般球速（平均差約 19 km/h），不是量到的球速');
   return lines;
 }
 
@@ -969,7 +1069,7 @@ export function bySound(candidates, impacts, cfg) {
 // at that time: the nearest swing within cfg.ball_swing_s, else one made at
 // the fastest movement of the hands within that (or at that time if it is not
 // known). seq: the cleaned pose the motion is of.
-export function fromBall(candidates, hits, seq, motion, cfg) {
+export function fromBall(candidates, hits, seq, motion, cfg, context = null) {
   const out = [];
   const free = [...candidates];
   const frameAt = (t) => Math.min(Math.max(pyRound(t * seq.fps), 0), seq.n - 1);
@@ -992,19 +1092,27 @@ export function fromBall(candidates, hits, seq, motion, cfg) {
         if (Number.isNaN(v)) v = 0;
         if (v > top) { top = v; frame = i; }
       }
-      cand = candidateAt(seq, motion, frame, cfg);
+      cand = candidateAt(seq, motion, frame, cfg, context);
+    }
+    if (cand.inputs && context) {
+      const x = [...cand.inputs.slice(0, -CONTEXT_INPUTS.length), ...context(cand.features.contact_frame, t)];
+      cand = { ...cand, cls: classifyLearned(x), inputs: x };
     }
     out.push({ ...cand, features: { ...cand.features, contact_time_s: t, contact_frame: frameAt(t) }, ball_seen: true });
   }
   return out.sort((a, b) => a.features.contact_time_s - b.features.contact_time_s);
 }
 
-// pipeline._candidate: the swing with contact at frame contact, classified.
-function candidateAt(seq, motion, contact, cfg) {
+// pipeline._candidate: the swing with contact at frame contact, classified;
+// context(frame, t): the learned CONTEXT_INPUTS there.
+function candidateAt(seq, motion, contact, cfg, context = null) {
   const features = extractFeatures(motion, contact, cfg);
   const wrist = wristSpeedMs(seq, motion.orientation, features, cfg);
   if (cfg.classifier === 'learned') {
-    const inputs = learnedInputs(features, wristsAtContact(seq, motion.orientation, features, wrist, cfg));
+    const inputs = learnedInputs(
+      features, wristsAtContact(seq, motion.orientation, features, wrist, cfg), handsAt(motion, features),
+      context ? context(features.contact_frame, features.contact_time_s) : NOWHERE,
+    );
     return { features, wrist, cls: classifyLearned(inputs), inputs };
   }
   return { features, wrist, cls: classifySwing(features, cfg), inputs: null };
@@ -1072,7 +1180,15 @@ export function serveRoutine(candidates, speed, cfg) {
 // options.impacts: the soundtrack's impact sounds ([{ t, db }], sound.js);
 // options.hits: when the shots are counted from the ball (analyzePeople), the
 // times this person sent it away: each is a shot, other swings are not.
+// options.far: the person is on the far side (where they are is not used);
+// options.usual: where they usually stand (live analysis: from a longer
+// stretch; undefined = from this pose).
 export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
+  const raw = seq;
+  const usual = options.usual !== undefined ? options.usual : options.far ? null : usualPlace(seq);
+  const context = (frame, t) => [
+    ...towardNet(raw, frame, usual), sinceOpponent(t, options.hits || [], options.others || []),
+  ];
   const view = options.view !== undefined ? options.view
     : cfg.view_correction !== 'off' ? estimateView(seq) : null;
   const corrected = !!view && cfg.view_correction !== 'off'
@@ -1082,7 +1198,7 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const motion = computeBodyMotion(clean, cfg, options.orientation || null);
   const candidates = [];
   for (const contact of detectSwings(motion, cfg)) {
-    const c = candidateAt(clean, motion, contact, cfg);
+    const c = candidateAt(clean, motion, contact, cfg, context);
     if (c.features.path_length >= cfg.min_swing_path) candidates.push(c);
   }
   const swings = candidates.filter((c) => inPicture(shown, c.features.contact_frame, cfg));
@@ -1095,7 +1211,7 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   if (!clean.world) cfg = { ...cfg, serve_routine_ratio: 0, serve_pause_ratio: 0 };
   const shots = [];
   const strokes = options.hits == null ? realStrokes(heard.candidates, cfg, minMs)
-    : fromBall(heard.candidates, options.hits, clean, motion, cfg);
+    : fromBall(heard.candidates, options.hits, clean, motion, cfg, context);
   for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of strokes) {
     let stroke = cls.stroke;
     const t = features.contact_time_s;
@@ -1127,7 +1243,8 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
 // (those that count; null without the ball).
 export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
   const { balls, ...rest } = options;
-  const byMotion = people.map((seq) => analyze(seq, cfg, { ...rest, hits: null }));
+  const far = farSide(people.map(usualPlace));
+  const byMotion = people.map((seq, k) => analyze(seq, cfg, { ...rest, hits: null, far: far[k] }));
   if (!balls || !cfg.use_ball) return { results: oneHit(byMotion, cfg), hits: null };
   const mine = byMotion.map((r) => r.shots.map((s) => s.time_s));
   const rally = new Rally(balls, people);
@@ -1154,6 +1271,7 @@ export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
       ...rest,
       hits: counted.filter((c) => c[1] === k).map((c) => c[0]),
       others: [...counted.filter((c) => c[1] !== k).map((c) => c[0]), ...check.back],
+      far: far[k],
     }),
     ball: check,
   }));

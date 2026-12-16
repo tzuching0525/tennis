@@ -37,7 +37,11 @@ class AnalysisConfig:
     # Turn the 3D skeleton to a level view square to the player's stance before
     # analysing (see view.py). "auto": only when the camera is well off that
     # view. Needs MediaPipe's 3D landmarks; poses without them are left as they are.
-    view_correction: ViewCorrection = "auto"
+    # Off: in tennis the camera angle MediaPipe's 3D landmarks give is often
+    # wrong (a side-on stance filmed from behind reads as a side view, 60°),
+    # and turning the skeleton then swapped forehand and backhand; the learned
+    # models do better without it (held-out real play: side 72% vs 69%).
+    view_correction: ViewCorrection = "off"
     view_min_side_on_deg: float = 20.0
     view_min_elev_deg: float = 15.0
 

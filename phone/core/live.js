@@ -10,7 +10,7 @@
 
 import {
   analyze, cleanPose, DEFAULT_CONFIG, detectOrientation, estimateView, isServe, labelKey, MAX_WRIST_MS,
-  needsCorrection, rateByMotion, resample, shotLabel, standardView,
+  needsCorrection, rateByMotion, resample, shotLabel, standardView, usualPlace,
 } from './analysis.js';
 
 export const ANALYSIS_FPS = 30; // the grid the poses are put on
@@ -18,7 +18,8 @@ export const WINDOW_S = 12; // the serve routine (8 s) plus MIN_HISTORY_S, and s
 export const UPDATE_EVERY_S = 0.5;
 export const FINAL_DELAY_S = 1.6;
 export const MIN_HISTORY_S = 3; // before a swing, so the preparation check has data
-// Racket arm, forehand side and camera angle: from the last minute, judged
+// Racket arm, forehand side, camera angle and where the player usually stands
+// (analysis.usualPlace): from the last minute, judged
 // again every half second during the first minute (each new swing helps),
 // then every 5 seconds. Nothing is reported before MIN_ORIENTATION_S.
 export const ORIENTATION_EVERY_S = 5;
@@ -38,6 +39,7 @@ export class LiveAnalyzer {
     this.orientation = null;
     this.view = null; // camera angle (analysis.estimateView), from the same history
     this.viewCorrected = false;
+    this.usual = null; // where the player usually stands, from the same history
     this.lastFinal = -Infinity;
   }
 
@@ -65,13 +67,14 @@ export class LiveAnalyzer {
         this.viewCorrected = !!this.view && (cfg.view_correction === 'on' || needsCorrection(this.view, cfg));
         const seen = this.viewCorrected ? standardView(seq, this.view) : seq;
         this.orientation = detectOrientation(cleanPose(seen, cfg), cfg);
+        this.usual = usualPlace(seq);
       }
     }
     if (!this.orientation) return [];
     const t0 = Math.max(this.start, now - WINDOW_S);
     const seq = this.grid(t0, now);
     if (seq.n < ANALYSIS_FPS) return [];
-    const result = analyze(seq, this.cfg, { orientation: this.orientation, view: this.view });
+    const result = analyze(seq, this.cfg, { orientation: this.orientation, view: this.view, usual: this.usual });
     const fresh = [];
     const serveSpeed = this.serveSpeed();
     const waiting = []; // slower swings that may be a serve's routine

@@ -12,7 +12,7 @@ import { BallFinder, paths as ballPaths } from './core/ball.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '13'; // sw.js VERSION ends with it
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -35,14 +35,16 @@ const MATCH_KEY = 'tennis-phone-match';
 // impactSound replaced sound (on by default before): bouncing the ball on the
 // strings before a serve sounds like a hit, so the ball is looked for instead.
 // servesOnly (a serve practice switch) is gone: the serve's routine is told
-// apart from strokes without it.
+// apart from strokes without it. view (the view correction) is gone: it
+// swapped forehand and backhand more often than it helped (config.py).
 const settings = {
-  hand: 'auto', model: 'full', view: 'auto', impactSound: false, ball: true,
+  hand: 'auto', model: 'full', impactSound: false, ball: true,
   voice: true, saySpeed: true, sayScore: true, speedScale: 1,
   ...store.get(SETTINGS_KEY, {}),
 };
 delete settings.sound;
 delete settings.servesOnly;
+delete settings.view;
 const saveSettings = () => store.set(SETTINGS_KEY, settings);
 // Where "上傳到 GitHub" saves the analysis data: kept apart from the settings,
 // which go into that file, so the token is never uploaded.
@@ -59,8 +61,7 @@ function githubTarget() {
 
 function analysisConfig() {
   return {
-    ...DEFAULT_CONFIG, handedness: settings.hand, view_correction: settings.view,
-    use_sound: settings.impactSound, use_ball: settings.ball,
+    ...DEFAULT_CONFIG, handedness: settings.hand, use_sound: settings.impactSound, use_ball: settings.ball,
   };
 }
 
@@ -1363,7 +1364,6 @@ function bindSetting(id, key, parse = (v) => v) {
 }
 bindSetting('set-hand', 'hand');
 bindSetting('set-model', 'model');
-bindSetting('set-view', 'view');
 bindSetting('set-ball', 'ball');
 for (const [id, key] of [['gh-repo', 'repo'], ['gh-token', 'token']]) {
   $(id).value = github[key];
@@ -1416,8 +1416,25 @@ $('app-version').textContent = `版本 ${APP_VERSION} · 所有分析都在手�
 
 // ------------------------------------------------------------ offline + test
 if ('serviceWorker' in navigator && location.protocol === 'https:' && !params.has('nosw')) {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    // A home-screen app comes back from the background without reloading:
+    // look for a new version whenever it is shown again.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
+  }).catch(() => {});
+  // A new version took over (not the first install): reload, or when the
+  // camera or an analysis is going, offer it.
+  let controller = navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    const before = controller;
+    controller = navigator.serviceWorker.controller;
+    if (!before) return;
+    if (live.running || !$('video-progress').hidden || vid.session) $('update').hidden = false;
+    else location.reload();
+  });
 }
+$('update').addEventListener('click', () => location.reload());
 
 // For automated tests: ?video=<url> analyses that video, ?live=<seconds>
 // runs the camera for that long; the result goes to #test-report.

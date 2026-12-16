@@ -27,7 +27,7 @@ import pytest
 from browser_page import page_result
 from test_ball import in_two_pieces, serving, sideways_toss, standing, toss_in_pieces
 
-from tennis_ai import ball, sound, video
+from tennis_ai import ball, learned, sound, video
 from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import (
     Analysis,
@@ -60,6 +60,15 @@ BROWSER_CANDIDATES = [
     shutil.which("chromium") or "",
     shutil.which("microsoft-edge") or "",
 ]
+
+
+def test_the_shown_version_is_the_offline_copys():
+    """app.js's APP_VERSION (shown in the settings) is the number of sw.js's
+    VERSION: bump both, or the phone cannot tell the user which one it runs."""
+    sw = (PHONE_DIR / "sw.js").read_text(encoding="utf-8")
+    app = (PHONE_DIR / "app.js").read_text(encoding="utf-8")
+    number = sw.split("const VERSION = 'tennis-phone-v", 1)[1].split("'", 1)[0]
+    assert number.isdigit() and f"export const APP_VERSION = '{number}';" in app
 
 
 def find_browser() -> str | None:
@@ -645,6 +654,11 @@ def _ball_people_cases() -> list[dict]:
     # away (a few pixels), or most of the hits.
     between = [(x + y) / 2 for x, y in zip(a, a[1:], strict=False)]
     passing = make_ball_frames(near, between)
+    # The other player much smaller: on the far side (where they are is not used).
+    small = PoseSequence(near.keypoints * 0.4 + (-50.0, 20.0), near.fps, near.width, near.height)
+    c = [s.time_s for s in analyze(small, AnalysisConfig()).shots]
+    sent = make_ball_frames(small, c[1::2], leave_torso_per_s=20.0)
+    rally = [ball.BallFrame(f.t, f.blobs + g.blobs) for f, g in zip(frames, sent, strict=False)]
 
     def plus(frames, area):
         return [
@@ -657,6 +671,7 @@ def _ball_people_cases() -> list[dict]:
         people_case("two-people-passing", [near, far], cfg, plus(both, 1.0)),
         people_case("two-people-mostly-passing", [near, far], cfg, plus(few, 40.0)),
         people_case("two-people", [near, far], cfg, both),
+        people_case("two-people-far", [near, small], cfg, rally),
         people_case("two-people-gaps", [near, far], cfg, gaps),
         people_case("two-people-few", [near, far], cfg, few),
         people_case("two-people-off", [near, far], AnalysisConfig(use_ball=False), both),
@@ -871,6 +886,14 @@ def test_phone_matches_python(tmp_path):
     assert [len(f["impacts"] or []) for f in files] in ([], [3, 3, 3, 0])
     assert report["pictures"] == len(pictures) and report["pictureFailures"] == []
     assert report["ballPeople"] == len(ball_people) and report["ballPeopleFailures"] == []
+    # Where the players are and when the other hit reach the stroke type, but
+    # not where the one on the far side is.
+    everyone = [p for c in ball_people for p in c["expected"]["people"]]
+    inputs = [[s["model_inputs"] for s in p["shots"]] for p in everyone]
+    known = [[[v is not None for v in x[-3:]] for x in p] for p in inputs]
+    assert any(k[2] for p in known for k in p)
+    assert any(p and all(k[:2] == [True, True] for k in p) for p in known)
+    assert any(p and all(k[:2] == [False, False] for k in p) for p in known)
     assert report["trackers"] == 2 and report["trackerFailures"] == []
     assert report["onCourt"] == 20 and report["onCourtFailures"] == []
     assert report["oneHit"] == 20 and report["oneHitFailures"] == []
@@ -960,5 +983,6 @@ def test_phone_matches_python(tmp_path):
     # Both classifiers are compared, the learned one with the 3D wrist inputs too.
     shots = [s for c in cases for s in c["expected"]["shots"]]
     assert any(s["model_inputs"] is None for s in shots)
-    racket_ms = [s["model_inputs"][-4] for s in shots if s["model_inputs"]]
+    k = learned.INPUTS.index("racket_wrist_ms")
+    racket_ms = [s["model_inputs"][k] for s in shots if s["model_inputs"]]
     assert any(v is None for v in racket_ms) and any(v is not None for v in racket_ms)

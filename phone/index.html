@@ -19,6 +19,7 @@
   <h1>網球分析</h1>
   <span class="pill" id="engine-pill" hidden></span>
 </header>
+<button class="update" id="update" hidden>有新版本：這次分析做完後，點這裡更新</button>
 
 <main>
   <!-- Live: the camera and a running list of shots. -->
@@ -140,8 +141,6 @@
         <select id="set-hand"><option value="auto">自動判斷</option><option value="right">右手</option><option value="left">左手</option></select></div>
       <div class="field"><label for="set-model">姿勢模型<small>「快速」較省電、較流暢；「標準」較準</small></label>
         <select id="set-model"><option value="full">標準</option><option value="lite">快速</option></select></div>
-      <div class="field"><label for="set-view">視角校正<small>從側面或高處拍時，把骨架轉成正面/背面來判斷</small></label>
-        <select id="set-view"><option value="auto">自動</option><option value="on">一律校正</option><option value="off">關閉</option></select></div>
       <div class="field"><label for="set-ball">從球算擊球數<small>分析影片時在整個畫面找球，看誰把球打出去，擊球數從球算；看不清楚球時只用動作判斷</small></label>
         <input type="checkbox" id="set-ball" checked></div>
       <div class="field"><label for="set-sound">也用擊球聲確認<small>只算有擊球聲的揮拍；發球前在拍面上拍球也會有聲音，影片配了音樂時不要開</small></label>

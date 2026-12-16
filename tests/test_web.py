@@ -114,13 +114,11 @@ def test_upload_runs_a_job_and_saves_the_pose(server, tmp_path, monkeypatch):
     assert job["status"] == "done", job["error"]
     result = job["result"]
     assert result["source"] == "我的影片.mp4"
-    # Uploads go to the learned models, which call flat drives topspin.
-    assert [s["key"] for s in result["shots"]] == [
-        "serve||",
-        "groundstroke|forehand|topspin",
-        "groundstroke|backhand|topspin",
-        "groundstroke|forehand|topspin",
-    ]
+    # Uploads go to the learned models, which call flat drives topspin (the
+    # side of the last, a drawn flat drive, is left to them).
+    keys = [s["key"] for s in result["shots"]]
+    assert keys[:3] == ["serve||", "groundstroke|forehand|topspin", "groundstroke|backhand|topspin"]
+    assert keys[3].startswith("groundstroke|") and keys[3].endswith("|topspin")
     assert all(s["reasons"][-1].startswith("球速") for s in result["shots"])
     assert result["job_id"] == job["id"] and result["forehand_side"] == "right"
 

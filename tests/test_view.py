@@ -59,17 +59,18 @@ def test_estimate_view_finds_the_camera_angle(yaw, elev):
 
 @pytest.mark.parametrize(("yaw", "elev"), [(45, 0), (-70, 0), (90, 30), (30, 40)])
 def test_strokes_seen_from_the_side_or_above_match_the_square_view(yaw, elev):
+    # The correction is off by default (config.py says why); this is the option.
     seq, _ = make_rally(DEMO_RALLY, seed=2)
     # Seen square on, with the same 3D landmarks (the serve rules use 3D speeds).
     square_on = PoseSequence(
         seq.keypoints, seq.fps, seq.width, seq.height, world=made_up_world(seq)
     )
-    square = analyze(square_on, rules_config(handedness="auto"))
+    square = analyze(square_on, rules_config(handedness="auto", view_correction="auto"))
     assert not square.view_corrected
     world = filmed_from(made_up_world(seq), yaw, elev)
     off = PoseSequence(project(world, seq), seq.fps, seq.width, seq.height, world=world)
 
-    corrected = analyze(off, rules_config(handedness="auto"))
+    corrected = analyze(off, rules_config(handedness="auto", view_correction="auto"))
     assert corrected.view_corrected
     labels = [(s.stroke, s.side, s.spin) for s in square.shots]
     assert [(s.stroke, s.side, s.spin) for s in corrected.shots] == labels
@@ -87,8 +88,9 @@ def test_no_correction_square_on_or_without_3d():
     assert not analyze(seq).view_corrected
     assert analyze(seq).view is None
     square = PoseSequence(seq.keypoints, seq.fps, seq.width, seq.height, world=made_up_world(seq))
-    result = analyze(square, rules_config(handedness="auto"))
+    result = analyze(square, rules_config(handedness="auto", view_correction="auto"))
     assert result.view is not None and not result.view_corrected
+    assert analyze(square, rules_config(handedness="auto")).view is None  # off by default
     # standard_view without 3D leaves the pose alone.
     assert standard_view(seq, View(60, 10)) is seq
 
