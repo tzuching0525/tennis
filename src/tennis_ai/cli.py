@@ -240,11 +240,9 @@ def cmd_score(args: argparse.Namespace) -> None:
 
 
 def cmd_ui(args: argparse.Namespace) -> None:
-    from .web.server import serve
+    from .ui import serve
 
-    serve(
-        port=args.port, lan=args.lan, open_browser=not args.no_browser, save_runs=not args.no_save
-    )
+    serve(port=args.port, open_browser=not args.no_browser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -275,13 +273,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", help="結果輸出成 JSON")
     sp.set_defaults(func=cmd_demo)
 
-    sp = sub.add_parser("ui", help="開啟網頁介面：上傳影片、看分析結果、修正標註、計分")
+    sp = sub.add_parser("ui", help="在電腦的瀏覽器開啟 App（和手機版是同一個）")
     sp.add_argument("--port", type=int, default=8000)
-    sp.add_argument(
-        "--lan", action="store_true", help="讓同一個 Wi-Fi 的手機也能打開（預設只有這台電腦）"
-    )
     sp.add_argument("--no-browser", action="store_true", help="不要自動開瀏覽器")
-    sp.add_argument("--no-save", action="store_true", help="不要保存分析過的骨架資料")
     sp.set_defaults(func=cmd_ui)
 
     sp = sub.add_parser("analyze", help="分析一支影片（需要 vision 套件）")

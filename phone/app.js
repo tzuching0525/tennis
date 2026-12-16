@@ -12,7 +12,7 @@ import { BallFinder, paths as ballPaths } from './core/ball.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
-export const APP_VERSION = '13'; // sw.js VERSION ends with it
+export const APP_VERSION = '14'; // sw.js VERSION ends with it
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -612,10 +612,14 @@ async function analyzeVideoFile(file) {
   try {
     const engine = await getEngine();
     engine.reset();
+    // (It may have failed already, while the model was loading.)
     await new Promise((resolve, reject) => {
+      const failed = () => reject(new Error('無法讀取這個影片：這個瀏覽器可能不支援它的格式'
+        + '（iPhone 的 HEVC 影片在 Windows 電腦上要先裝「HEVC 視訊延伸模組」）'));
       if (player.readyState >= 1) resolve();
+      else if (player.error) failed();
       player.onloadedmetadata = resolve;
-      player.onerror = () => reject(new Error('無法讀取這個影片'));
+      player.onerror = failed;
     });
     $('video-stage').hidden = false;
     // The soundtrack is read alongside (it takes a second or two).
@@ -626,8 +630,7 @@ async function analyzeVideoFile(file) {
     const { frames, frameInterval } = await decodePoses(player, engine, ball);
     vid.timing = { ...engine.stats, totalMs: performance.now() - started, duration: player.duration };
     const w = player.videoWidth; const h = player.videoHeight;
-    // At most ANALYSIS_FPS, as the Python web page does (and as the learned
-    // models were trained).
+    // At most ANALYSIS_FPS, as the learned models were trained.
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const impacts = await heard;
     const people = peopleIn(frames, engine, frameInterval).map((number) => {
@@ -1107,6 +1110,20 @@ $('video-file').addEventListener('change', (e) => {
   if (file) analyzeVideoFile(file);
   e.target.value = '';
 });
+// On a computer: a video dropped anywhere on the page is analysed (not while
+// the camera or another analysis is going).
+const droppedVideo = (e) => [...((e.dataTransfer && e.dataTransfer.files) || [])]
+  .find((f) => f.type.startsWith('video/') || /\.(mov|mp4|m4v|webm)$/i.test(f.name));
+document.addEventListener('dragover', (e) => {
+  if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault();
+});
+document.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const file = droppedVideo(e);
+  if (!file || live.running || !$('video-progress').hidden) return;
+  showTab('video');
+  analyzeVideoFile(file);
+});
 $('video-play').addEventListener('click', () => {
   const player = $('player');
   if (player.paused) player.play(); else player.pause();
@@ -1412,7 +1429,7 @@ $('apply-known').addEventListener('click', () => {
   $('known-result').textContent = `${labelOf(shot.key)}：估計 ${Math.round(raw)} → 實際 ${known} km/h，倍率 ${settings.speedScale}`;
 });
 
-$('app-version').textContent = `版本 ${APP_VERSION} · 所有分析都在手機上進行，影片不會上傳。`;
+$('app-version').textContent = `版本 ${APP_VERSION} · 所有分析都在這台手機或電腦上進行，影片不會上傳。`;
 
 // ------------------------------------------------------------ offline + test
 if ('serviceWorker' in navigator && location.protocol === 'https:' && !params.has('nosw')) {

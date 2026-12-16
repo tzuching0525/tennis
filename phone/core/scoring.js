@@ -135,7 +135,7 @@ export class Match {
     return `${POINT_NAMES[a]}-${POINT_NAMES[b]}`;
   }
 
-  // Each player's point column on a scoreboard (web/server.score_state).
+  // Each player's point column on a scoreboard: 0/15/30/40/Ad, or the tiebreak count.
   pointCells() {
     const s = this.s;
     const [a, b] = s.points;
