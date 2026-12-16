@@ -104,6 +104,9 @@ class Analysis:
     ball: dict | None = None
 
 
+IN_PLAY_S = 2.0  # someone else sent the ball this soon before: in play, no serve
+
+
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
     return analyze_people([seq], cfg)[0].shots
 
@@ -113,6 +116,7 @@ def analyze(
     cfg: AnalysisConfig | None = None,
     impacts: list[sound.Impact] | None = None,
     hits: list[float] | None = None,
+    others: list[float] | None = None,
 ) -> Analysis:
     """Shots plus what the display needs: the detected orientation and the cleaned pose.
 
@@ -123,6 +127,8 @@ def analyze(
     this person sent it away (ball.hits). Each is a shot: the swing at it, or
     the fastest movement of the hands around it when no swing was found; other
     swings are not.
+    others: with hits, when someone else sent the ball (or it came back from
+    someone not followed): an overhead within IN_PLAY_S after it is no serve.
     """
     cfg = cfg or AnalysisConfig()
     view = estimate_view(seq.world) if cfg.view_correction != "off" else None
@@ -161,8 +167,10 @@ def analyze(
     for cand in strokes:
         feats, wrist, cls = cand.features, cand.wrist_ms, cand.cls
         stroke = cls.stroke
-        if stroke == "overhead" and is_serve(feats.contact_time_s, wrist, shots, cfg):
-            stroke = "serve"
+        t = feats.contact_time_s
+        if stroke == "overhead" and is_serve(t, wrist, shots, cfg):
+            if not any(0 < t - o <= IN_PLAY_S for o in others or ()):
+                stroke = "serve"
         shot = Shot(len(shots), stroke, cls.side, cls.spin, cls.confidence, feats)
         shot.swing_speed_ms = wrist
         shot.ball_seen = cand.ball_seen
@@ -235,11 +243,11 @@ def analyze_people(
 
     A hit counts when the hitter swung then (the motion found a swing within
     cfg.ball_swing_s), or when the ball looks next to them
-    (cfg.ball_alone_size). The ball is used when its hits are at least
-    cfg.ball_min_seen of the swings the motion found, and at least
-    cfg.ball_min_with_swing of them came with a swing. A swing that gave no hit
-    still counts when the ball was seen sent away from the swinger's hand then
-    (ball.Rally.sent). The opponent nobody followed is seen in the ball coming
+    (cfg.ball_alone_size). A swing that gave no hit still counts when the
+    ball was seen sent away from the swinger's hand then (ball.Rally.sent).
+    The ball is used when the shots it gives are at least cfg.ball_min_seen of
+    the swings the motion found, and at least cfg.ball_min_with_swing of its
+    hits came with a swing. The opponent nobody followed is seen in the ball coming
     back: the times are in .ball["back"] (ball.Rally.came_back).
     """
     cfg = cfg or AnalysisConfig()
@@ -251,14 +259,6 @@ def analyze_people(
     rally = ball.Rally(frames, people)
     found, with_swing = counted_hits(rally.hits(), mine, cfg)
     swings = len(_together([t for m in mine for t in m], ball.ONE_AT_A_TIME_S))
-    used = (
-        bool(found)
-        and len(found) >= cfg.ball_min_seen * swings
-        and with_swing >= cfg.ball_min_with_swing
-    )
-    check = {"hits": len(found), "swings": swings, "with_swing": round(with_swing, 2), "used": used}
-    if not used:
-        return [replace(a, ball=check) for a in _one_hit(by_motion, cfg)]
     # (time, person, the ball's track after) of every hit counted
     counted = [(h.t, h.person, h.track) for h in found]
     for k, times in enumerate(mine):
@@ -267,13 +267,32 @@ def analyze_people(
                 continue
             if any(abs(c[0] - t) <= ball.ONE_AT_A_TIME_S for c in counted):
                 continue
+            if any(c[1] == k and abs(c[0] - t) <= ball.OVER_AND_BACK_S for c in counted):
+                continue  # the ball they hit cannot be back with them yet
             track = rally.sent(k, t)
             if track is not None:
                 counted.append((t, k, track))
     counted.sort(key=lambda c: (c[0], c[1]))
+    used = (
+        bool(found)
+        and len(counted) >= cfg.ball_min_seen * swings
+        and with_swing >= cfg.ball_min_with_swing
+    )
+    check = {"hits": len(found), "swings": swings, "with_swing": round(with_swing, 2), "used": used}
+    if not used:
+        return [replace(a, ball=check) for a in _one_hit(by_motion, cfg)]
     check["back"] = came_back(rally, counted)
     return [
-        replace(analyze(seq, cfg, impacts, [t for t, p, _ in counted if p == k]), ball=check)
+        replace(
+            analyze(
+                seq,
+                cfg,
+                impacts,
+                [t for t, p, _ in counted if p == k],
+                [t for t, p, _ in counted if p != k] + check["back"],
+            ),
+            ball=check,
+        )
         for k, seq in enumerate(people)
     ]
 

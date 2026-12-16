@@ -75,8 +75,12 @@ def test_small_player_gets_a_crop_and_a_large_one_does_not():
     assert 400 - y0 > y0 + side - 600
     # Kept while the player stays inside it.
     assert _crop_around(small + [10, 5], 1920, 1080, box) == box
-    # A player filling the frame is analysed on the full frame.
-    assert _crop_around(small * [1, 3] - [0, 900], 1920, 1080) is None
+    # A player filling the frame is analysed on the full frame ...
+    assert _crop_around(small * [1, 5] - [0, 1700], 1920, 1080) is None
+    # ... but one as tall as a wide, low frame still gets a crop (taller than
+    # the frame, black above and below): on the whole frame they would be small.
+    tall = _crop_around(small * [1, 3] - [0, 900], 1920, 1080)
+    assert tall is not None and tall[2] == round(600 * 2.2) > 1080
     assert _crop_around(np.full((33, 2), np.nan), 1920, 1080) is None
 
 
@@ -160,7 +164,7 @@ def test_the_tracker_keeps_numbers_and_counts_people():
 def test_someone_lost_and_found_again_is_the_same_person():
     """The tracker lost 1 (a bad pose, a dive) and took them for someone new:
     found again soon, near, about their size, they are 1 again."""
-    from tennis_ai.video import JOIN_S, _joined
+    from tennis_ai.video import JOIN_OVERLAP_S, JOIN_S, _joined
 
     def seen(t0: float, t1: float, x: float, size: float, y: float = 400.0):
         return [(float(t), x, y, size) for t in np.arange(t0, t1, 1 / 30)]
@@ -169,6 +173,8 @@ def test_someone_lost_and_found_again_is_the_same_person():
     other = seen(0, 12, 900, 15, y=200)  # the other player, all along
     assert _joined([(1, one), (2, other), (3, seen(4.2, 12, 560, 45))]) == {3: 1}
     # Lost twice: both later numbers are 1.
+    # Seen twice at once a moment (a bad pose next to them): still them.
+    assert _joined([(1, one), (2, other), (3, seen(3 - JOIN_OVERLAP_S / 2, 12, 520, 32))]) == {3: 1}
     three = seen(4.2, 7, 560, 45)
     assert _joined([(3, three), (1, one), (4, seen(8, 12, 600, 40)), (2, other)]) == {3: 1, 4: 1}
     for later in (
@@ -176,6 +182,7 @@ def test_someone_lost_and_found_again_is_the_same_person():
         seen(4.2, 12, 560, 70),  # much bigger
         seen(4.2, 12, 500 + 30 * 20, 30),  # too far to have run there
         seen(2, 12, 560, 30),  # seen with 1 at once: someone else
+        seen(3 - 2 * JOIN_OVERLAP_S, 12, 520, 32),  # ... even briefly
     ):
         assert _joined([(1, one), (2, other), (3, later)]) == {}
     assert _joined([]) == {} and _joined([(1, [])]) == {}
@@ -187,4 +194,6 @@ def test_people_on_court_leave_out_those_passing_by():
     people = [(1, [50.0] * 300), (2, [20.0] * 280), (3, [120.0] * 40), (4, [90.0] * 20)]
     # 4 was seen for 0.67 s; 3 for 13% of the time 1 was. 1 x 50 > 2 x 20.
     assert _people_on_court(people, 1 / 30) == [1, 2]
+    # Someone in front of the camera half the time, looking twice as large.
+    assert _people_on_court([(1, [60.0] * 135), (2, [25.0] * 274)], 1 / 30) == [2, 1]
     assert _people_on_court([], 1 / 30) == []

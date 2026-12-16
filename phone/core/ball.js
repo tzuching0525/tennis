@@ -41,9 +41,18 @@ const MIN_TRAVEL_PX = 10.0;
 const SMOOTH = [1.2, 0.15];
 const EDGE = 0.03;
 const SAME_PERSON_S = 0.3;
+// Nobody hits twice this soon: a hit of one person this soon after another, its
+// ball starting where that one's was last seen (CAUGHT_S, CAUGHT_REACH), is the
+// same ball's path seen in two pieces.
+const AGAIN_S = 0.6;
 export const ONE_AT_A_TIME_S = 0.35;
 const TOSS_S = 1.6;
 const TOSS_SLANT = 0.35;
+// A ball seen last this soon before the same person's next hit, this many torso
+// lengths from where that one starts, came back to them (a toss, seen going
+// sideways when the camera turns).
+const CAUGHT_S = 0.4;
+const CAUGHT_REACH = 2.0;
 const POSE_WITHIN_S = 0.2;
 export const AWAY_SPEED = 2.0;
 const SENT_SCORE = -1.0;
@@ -53,6 +62,8 @@ const BACK_POINTS = 8;
 const BACK_TRAVEL = 1.0;
 const COME_BACK_S = 0.3;
 const RALLY_S = 4.0;
+// The ball goes over the net and comes back no sooner (both at the net).
+export const OVER_AND_BACK_S = 0.8;
 
 const LIMB_RADIUS = 0.2;
 const HEAD_RADIUS = 0.45;
@@ -624,7 +635,8 @@ export class Rally {
       if (e !== null) events.push(e);
     }
     events.sort((a, b) => a.t - b.t || a.person - b.person);
-    events = notTosses(notDown(onePerPerson(events)));
+    events = notContinued(notDown(onePerPerson(events)), this.poses);
+    events = notTosses(events, this.poses, this.paths);
     const kept = [];
     for (const e of [...events].sort((a, b) => a.reach - b.reach)) {
       if (!kept.some((k) => Math.abs(e.t - k.t) <= ONE_AT_A_TIME_S)) kept.push(e);
@@ -778,6 +790,19 @@ function median(values) {
   return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
 }
 
+// Without the hits that are the rest of an earlier hit's ball: the same person
+// within AGAIN_S, starting where it was last seen (caught).
+function notContinued(events, poses) {
+  const out = [];
+  const last = []; // the last piece of each kept hit's ball
+  for (const e of events) {
+    const k = out.findIndex((f, i) => f.person === e.person && e.t - f.t > 0 && e.t - f.t <= AGAIN_S
+      && caught(last[i], e, poses));
+    if (k < 0) { out.push(e); last.push(e); } else last[k] = e;
+  }
+  return out;
+}
+
 function onePerPerson(events) {
   const out = [];
   for (const e of events) {
@@ -793,13 +818,50 @@ function upright(e, up) {
   return (up ? dy < 0 : dy > 0) && Math.abs(dx) <= TOSS_SLANT * Math.abs(dy);
 }
 
-// Without the toss of a serve: the ball sent straight up, then sent away by
-// the same person within TOSS_S.
-function notTosses(events) {
+// ball._not_tosses: without the toss of a serve: the ball sent straight up,
+// or seen coming back to the same person, then sent away by them within
+// TOSS_S (seen in pieces: only when that hit starts above their head).
+function notTosses(events, poses, tracks) {
   return events.filter((e, i) => {
     const after = events.slice(i + 1).filter((f) => f.t - e.t > 0 && f.t - e.t <= TOSS_S);
-    return !(after.length && after[0].person === e.person && upright(e, true));
+    if (!after.length || after[0].person !== e.person) return true;
+    const f = after[0];
+    if (upright(e, true) || caught(e, f, poses)) return false;
+    return !(aboveHead(f, poses) && sameBall(lastSeen(e, tracks, poses, f.track[0][0]), f.track[0], f.person, poses));
   });
+}
+
+// ball._above_head: whether f's ball starts above the hitter's head.
+function aboveHead(f, poses) {
+  const [t, , y] = f.track[0];
+  const a = poses.at(f.person, t);
+  return a !== null && finitePoint(a[0], 0) && y < a[0][1];
+}
+
+// Whether e's ball was last seen where f's starts, just before: the same ball,
+// back with the person who sent it away.
+function caught(e, f, poses) {
+  return sameBall(e.track[e.track.length - 1], f.track[0], f.person, poses);
+}
+
+// ball._same_ball: whether a ball last seen at end is the one seen from start.
+function sameBall(end, start, person, poses) {
+  const [t0, x0, y0] = end;
+  const [t1, x1, y1] = start;
+  const a = poses.at(person, t1);
+  if (a === null || !(t1 - t0 >= 0 && t1 - t0 <= CAUGHT_S)) return false;
+  return Math.hypot(x1 - x0, y1 - y0) <= CAUGHT_REACH * a[1];
+}
+
+// ball._last_seen: where e's ball was last seen before the time `before`,
+// followed on over the moments it was lost.
+function lastSeen(e, tracks, poses, before) {
+  let end = e.track[e.track.length - 1];
+  for (;;) {
+    const more = tracks.find((tr) => end[0] < tr[0][0] && tr[0][0] < before && sameBall(end, tr[0], e.person, poses));
+    if (!more) return end;
+    end = more[more.length - 1];
+  }
 }
 
 // Without the ball sent straight down: bounced before a serve, dropped.

@@ -6,7 +6,7 @@ import pytest
 from tennis_ai.classify import shot_label
 from tennis_ai.config import AnalysisConfig
 from tennis_ai.evaluation import TruthShot, evaluate
-from tennis_ai.pipeline import analyze_pose, in_picture, is_serve, serve_routine
+from tennis_ai.pipeline import IN_PLAY_S, analyze, analyze_pose, in_picture, is_serve, serve_routine
 from tennis_ai.pose import PoseSequence
 from tennis_ai.swing import detect_orientation
 from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_rally, rules_config
@@ -76,6 +76,21 @@ def test_overhead_after_pause_is_serve_and_in_rally_is_overhead():
     seq, _ = make_rally(specs)
     strokes = [s.stroke for s in analyze_pose(seq, rules_config())]
     assert strokes == ["serve", "groundstroke", "overhead"]
+
+
+def test_an_overhead_soon_after_someone_else_hit_is_no_serve():
+    """Counted from the ball: the overhead after a pause is a serve, unless
+    someone else sent the ball shortly before (a smash of their lob)."""
+    specs = [SwingSpec("serve"), SwingSpec("groundstroke", "forehand", "topspin")]
+    seq, _ = make_rally(specs)
+    hits = [s.time_s for s in analyze_pose(seq, rules_config())]
+    alone = analyze(seq, rules_config(), hits=hits).shots
+    assert [s.stroke for s in alone] == ["serve", "groundstroke"]
+    lob = hits[0] - IN_PLAY_S / 2
+    in_play = analyze(seq, rules_config(), hits=hits, others=[lob]).shots
+    assert [s.stroke for s in in_play] == ["overhead", "groundstroke"]
+    long_before = analyze(seq, rules_config(), hits=hits, others=[hits[0] - 2 * IN_PLAY_S]).shots
+    assert [s.stroke for s in long_before] == ["serve", "groundstroke"]
 
 
 def test_overheads_in_serve_practice_are_serves():

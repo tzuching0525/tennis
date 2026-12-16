@@ -11,7 +11,7 @@
 // the origin, axes as the camera's (x right, y down, z away from the camera).
 
 import { MODEL } from './learned-model.js';
-import { AWAY_SPEED, ONE_AT_A_TIME_S, Rally } from './ball.js';
+import { AWAY_SPEED, ONE_AT_A_TIME_S, OVER_AND_BACK_S, Rally } from './ball.js';
 import { atContact, soundDelay } from './sound.js';
 
 export const LANDMARKS = {
@@ -930,6 +930,9 @@ export function inPicture(pose, frame, cfg) {
 // start, after a pause, or soon after another serve (serve practice);
 // otherwise it is a smash. shots: the shots before it; those much slower than
 // it (cfg.serve_pause_ratio) do not break the pause.
+// pipeline.IN_PLAY_S: someone else sent the ball this soon before: in play, no serve.
+export const IN_PLAY_S = 2.0;
+
 export function isServe(t, wristMs, shots, cfg) {
   const floor = finite(wristMs) ? cfg.serve_pause_ratio * pyMin(wristMs, MAX_WRIST_MS) : 0;
   let previous = null;
@@ -1095,7 +1098,9 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
     : fromBall(heard.candidates, options.hits, clean, motion, cfg);
   for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of strokes) {
     let stroke = cls.stroke;
-    if (stroke === 'overhead' && isServe(features.contact_time_s, wrist, shots, cfg)) stroke = 'serve';
+    const t = features.contact_time_s;
+    if (stroke === 'overhead' && isServe(t, wrist, shots, cfg)
+      && !(options.others || []).some((o) => t - o > 0 && t - o <= IN_PLAY_S)) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
     shot.swing_speed_ms = wrist;
     shot.ball_seen = ballSeen ?? null;
@@ -1128,23 +1133,28 @@ export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
   const rally = new Rally(balls, people);
   const { hits: found, withSwing } = countedHits(rally.hits(), mine, cfg);
   const swings = together(mine.flat(), ONE_AT_A_TIME_S).length;
-  const used = found.length > 0 && found.length >= cfg.ball_min_seen * swings && withSwing >= cfg.ball_min_with_swing;
-  const check = { hits: found.length, swings, with_swing: pyRound(withSwing * 100) / 100, used };
-  if (!used) return { results: oneHit(byMotion, cfg).map((r) => ({ ...r, ball: check })), hits: found };
   // [time, person, the ball's track after] of every hit counted
   const counted = found.map((h) => [h.t, h.person, h.track]);
   mine.forEach((times, k) => {
     for (const t of times) {
       if (found.some((h) => h.person === k && Math.abs(h.t - t) <= cfg.ball_swing_s)) continue;
       if (counted.some((c) => Math.abs(c[0] - t) <= ONE_AT_A_TIME_S)) continue;
+      if (counted.some((c) => c[1] === k && Math.abs(c[0] - t) <= OVER_AND_BACK_S)) continue;
       const track = rally.sent(k, t);
       if (track !== null) counted.push([t, k, track]);
     }
   });
   counted.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const used = found.length > 0 && counted.length >= cfg.ball_min_seen * swings && withSwing >= cfg.ball_min_with_swing;
+  const check = { hits: found.length, swings, with_swing: pyRound(withSwing * 100) / 100, used };
+  if (!used) return { results: oneHit(byMotion, cfg).map((r) => ({ ...r, ball: check })), hits: found };
   check.back = cameBack(rally, counted);
   const results = people.map((seq, k) => ({
-    ...analyze(seq, cfg, { ...rest, hits: counted.filter((c) => c[1] === k).map((c) => c[0]) }),
+    ...analyze(seq, cfg, {
+      ...rest,
+      hits: counted.filter((c) => c[1] === k).map((c) => c[0]),
+      others: [...counted.filter((c) => c[1] !== k).map((c) => c[0]), ...check.back],
+    }),
     ball: check,
   }));
   return { results, hits: found };

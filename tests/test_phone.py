@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from browser_page import page_result
+from test_ball import in_two_pieces, serving, sideways_toss, standing, toss_in_pieces
 
 from tennis_ai import ball, sound, video
 from tennis_ai.config import AnalysisConfig
@@ -155,16 +156,18 @@ def fixture_case(
     cfg: AnalysisConfig,
     impacts: list[sound.Impact] | None = None,
     hits: list[float] | None = None,
+    others: list[float] | None = None,
 ) -> dict:
-    """One pose sequence (impact sounds, the times the ball was sent away) with
-    what the Python pipeline makes of it."""
-    result = analyze(seq, cfg, impacts, hits)
+    """One pose sequence (impact sounds, the times the ball was sent away, by
+    them and by others) with what the Python pipeline makes of it."""
+    result = analyze(seq, cfg, impacts, hits, others)
     return _clean(
         {
             "name": name,
             **_pose_json(seq),
             "impacts": None if impacts is None else [asdict(i) for i in impacts],
             "hits": hits,
+            "others": others,
             "config": _config_json(cfg),
             "expected": _expected(result),
         }
@@ -184,14 +187,25 @@ def people_case(
     balls: list[ball.BallFrame] | None,
 ) -> dict:
     """Several people on court and the ball frames, with what analyze_people
-    makes of them (and the hits that count, ball.hits and counted_hits)."""
+    makes of them (the hits that count, ball.hits and counted_hits, and all
+    of ball.hits)."""
     people = [PoseSequence(p.keypoints, p.fps, p.width, p.height, world=p.world) for p in people]
     people[0].balls = balls
     results = analyze_people(people, cfg)
-    found = None
+    found = raw = None
     if balls is not None and cfg.use_ball:
         swings = [[s.time_s for s in analyze(p, cfg).shots] for p in people]
-        found = counted_hits(ball.hits(balls, people), swings, cfg)[0]
+        raw = ball.hits(balls, people)
+        found = counted_hits(raw, swings, cfg)[0]
+
+    def listed(hits):
+        if hits is None:
+            return None
+        return [
+            {"t": h.t, "person": h.person, "reach": h.reach, "track": len(h.track), "size": h.size}
+            for h in hits
+        ]
+
     return _clean(
         {
             "name": name,
@@ -200,18 +214,8 @@ def people_case(
             "config": _config_json(cfg),
             "expected": {
                 "people": [_expected(r) for r in results],
-                "hits": None
-                if found is None
-                else [
-                    {
-                        "t": h.t,
-                        "person": h.person,
-                        "reach": h.reach,
-                        "track": len(h.track),
-                        "size": h.size,
-                    }
-                    for h in found
-                ],
+                "hits": listed(found),
+                "raw": listed(raw),
             },
         }
     )
@@ -347,6 +351,11 @@ def _synthetic_cases() -> list[dict]:
     between = [0.2, hit[0], (hit[1] + hit[2]) / 2]
     cases.append(fixture_case("ball-hit-without-swing", seq, AnalysisConfig(), hits=between))
     cases.append(fixture_case("ball-no-hits", seq, AnalysisConfig(), hits=[]))
+    # An overhead soon after someone else sent the ball is no serve.
+    seq, _ = make_rally([SwingSpec("serve"), SwingSpec("groundstroke", "forehand", "topspin")])
+    hit = [s.time_s for s in analyze(seq, AnalysisConfig()).shots]
+    for name, lob in (("ball-in-play", hit[0] - 1.0), ("ball-not-in-play", hit[0] - 3.0)):
+        cases.append(fixture_case(name, seq, AnalysisConfig(), hits=hit, others=[lob]))
     bounces = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
     seq = with_world(make_rally(bounces, interval_s=3.0, seed=4)[0], 0)
     contacts = [s.time_s for s in analyze(seq, AnalysisConfig()).shots]
@@ -654,6 +663,14 @@ def _ball_people_cases() -> list[dict]:
         people_case("two-people-no-balls", [near, far], cfg, None),
         people_case("serve-practice", [server], cfg, practice),
         people_case("hit-away", [near], cfg, away),
+        # A toss seen slanted (the camera turning) and a ball seen in two pieces.
+        people_case("toss-sideways", [standing()], cfg, sideways_toss(standing())),
+        people_case("in-two-pieces", [standing()], cfg, in_two_pieces(standing())),
+        # A toss lost from sight on the way: before a serve (above the head) or not.
+        people_case("toss-in-pieces", [serving(True)], cfg, toss_in_pieces(serving(True))),
+        people_case(
+            "toss-in-pieces-low", [serving(False)], cfg, toss_in_pieces(serving(False), 8.0)
+        ),
     ]
 
 

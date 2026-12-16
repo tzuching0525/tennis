@@ -96,9 +96,9 @@ MAX_PEOPLE = 4
 CROP_SCALE = 2.2  # crop side / player's size: room for the arms and for moving
 CROP_LIFT = 0.1  # the crop sits this much (of its side) higher: arms go up, not down
 CROP_MARGIN = 0.12  # move the crop once the player comes this close to its edge
-FULL_FRAME_SHARE = (
-    0.75  # no crop (the whole frame) when it would cover this much of the frame anyway
-)
+FULL_FRAME_SHARE = 0.75  # no crop (the whole frame) when it is this much of the frame's
+# longer side anyway (in a wide, low frame the crop may be taller than the frame:
+# black above and below, the player still large for the pose model)
 SCAN_SHARES = (0.6, 0.3)  # search tiles, as shares of the frame's shorter side
 SCAN_EVERY = 2  # while someone is followed, one search region every this many frames ...
 SCAN_PER_FRAME_IDLE = 4  # ... and this many each frame while nobody is
@@ -140,7 +140,7 @@ def _crop_around(
         return None
     x0, y0, x1, y1 = ext
     side = max(x1 - x0, y1 - y0, 1.0) * CROP_SCALE
-    if side >= FULL_FRAME_SHARE * min(width, height):
+    if side >= FULL_FRAME_SHARE * max(width, height):
         return None
     side = max(side, 64.0)
     if current is not None:
@@ -423,7 +423,7 @@ def extract_people(
 
     # Per person number: frame index -> (points, visibility, world).
     found: dict[int, dict[int, Person]] = {}
-    finder: BallFinder | None = None
+    ball_finder: BallFinder | None = None
     tracker: PeopleTracker | None = None
     followers = [
         vision.PoseLandmarker.create_from_options(options(vision.RunningMode.VIDEO, FOLLOW_POSES))
@@ -441,7 +441,7 @@ def extract_people(
                 if not width:
                     height, width = frame.shape[:2]
                     tracker = PeopleTracker(width, height, max_people)
-                    finder = BallFinder(width, height) if find_ball else None
+                    ball_finder = BallFinder(width, height) if find_ball else None
                 assert tracker is not None
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 timestamp_ms = int(round(i * 1000.0 / fps))
@@ -468,8 +468,8 @@ def extract_people(
                 here = dict(tracker.update(i / fps, in_crops, searched))
                 for number, person in here.items():
                     found.setdefault(number, {})[i] = person
-                if finder is not None:
-                    finder.add(i / fps, rgb)
+                if ball_finder is not None:
+                    ball_finder.add(i / fps, rgb)
                 i += 1
                 for _ in range(stride - 1):
                     cap.grab()
@@ -487,7 +487,7 @@ def extract_people(
     if not i:
         raise ValueError(f"No frames could be read from {video_path}")
     assert tracker is not None
-    balls = finder.finish() if finder is not None else None
+    balls = ball_finder.finish() if ball_finder is not None else None
     seen = [
         (
             n,
@@ -534,6 +534,7 @@ MIN_PRESENCE = (
 
 
 JOIN_S = REFIND_S  # someone lost, found again this soon as someone new ...
+JOIN_OVERLAP_S = 0.2  # ... (or seen twice at once this long, a bad pose next to them) ...
 JOIN_FRAMES = 15  # ... looking about the same size (over this many frames) ...
 # ... where they could have run to (MAX_JUMP, RUN_SPEED): the same person
 
@@ -541,9 +542,10 @@ JOIN_FRAMES = 15  # ... looking about the same size (over this many frames) ...
 def _joined(people: list[tuple[int, list[tuple[float, float, float, float]]]]) -> dict[int, int]:
     """Numbers of people the tracker lost and then took for someone new: later
     number -> the earlier one's. people: (number, [(t, torso centre x, y,
-    torso length)] in time order) of everyone it counted. The two were never
-    seen together, the later one was first found within JOIN_S of the earlier
-    one's last time, where they could have run to, about their size."""
+    torso length)] in time order) of everyone it counted. The two were seen
+    together for at most JOIN_OVERLAP_S, the later one was first found within
+    JOIN_S of the earlier one's last time, where they could have run to,
+    about their size."""
     joined: dict[int, int] = {}
     groups: list[list] = []  # [number, last t, x, y, torso lengths]
     for number, seen in sorted((q for q in people if q[1]), key=lambda q: (q[1][0][0], q[0])):
@@ -552,13 +554,13 @@ def _joined(people: list[tuple[int, list[tuple[float, float, float, float]]]]) -
         best = None
         for g in groups:
             gap = t - g[1]
-            if gap <= 0 or gap > JOIN_S:
+            if gap < -JOIN_OVERLAP_S or gap > JOIN_S:
                 continue
             tail = max(_middle(g[4][-JOIN_FRAMES:]), 1.0)
             d = math.hypot(x - g[2], y - g[3])
             if not 1 / MAX_GROWTH <= head / tail <= MAX_GROWTH:
                 continue
-            if d > (MAX_JUMP + RUN_SPEED * gap) * tail:
+            if d > (MAX_JUMP + RUN_SPEED * max(gap, 0.0)) * tail:
                 continue
             if best is None or d < best[0]:
                 best = (d, g)
@@ -581,10 +583,11 @@ def _people_on_court(people: list[tuple[int, list[float]]], dt: float) -> list[i
     """Numbers of the people on court, of (number, torso lengths in the frames
     they were found in): found for MIN_PERSON_S and MIN_PRESENCE of the time
     the most seen one was (not someone passing by), the most seen and largest
-    first."""
+    first: the time counts more than the size (someone in front of the camera
+    half the time, looking twice as large, comes after a player seen all along)."""
     most = max((len(sizes) for _, sizes in people), default=0)
     kept = [
-        (number, len(sizes) * sorted(sizes)[len(sizes) // 2])
+        (number, len(sizes) * math.sqrt(sorted(sizes)[len(sizes) // 2]))
         for number, sizes in people
         if len(sizes) * dt >= MIN_PERSON_S and len(sizes) >= MIN_PRESENCE * most
     ]

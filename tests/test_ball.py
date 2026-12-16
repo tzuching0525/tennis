@@ -204,6 +204,106 @@ def test_only_one_hit_at_a_time():
     assert len(hits) == 1 and hits[0].person == 0
 
 
+def sideways_toss(seq: PoseSequence):
+    """A serve whose toss looks slanted (the camera turning): up from the left
+    hand at 0.5 s, back down by the right hand at 1.3 s, sent away at 1.4 s."""
+    hand, L = wrist(seq, "left_wrist"), torso(seq)
+
+    def toss(s):
+        return hand[0] + 3 * L * s, hand[1] - 8 * L * s + 9 * L * s * s
+
+    top = toss(0.8)
+
+    def path(t):
+        if 0.5 <= t <= 1.3:
+            return toss(t - 0.5)
+        if 1.4 <= t <= 1.8:
+            return top[0] + 8 * L * (t - 1.4), top[1] - 4 * L * (t - 1.4)
+        return None
+
+    return blobs_on(path)
+
+
+def serving(raised: bool) -> PoseSequence:
+    """Standing, the left hand held out to the side (to toss), the right one up
+    above the head (raised) or down."""
+    seq = standing()
+    kp, L = seq.keypoints.copy(), torso(seq)
+    shoulder = seq.keypoints[0][LANDMARKS["right_shoulder"]]
+    kp[:, LANDMARKS["left_elbow"]] = kp[0][LANDMARKS["left_shoulder"]] + (2.15 * L, 1.05 * L)
+    kp[:, LANDMARKS["left_wrist"]] = shoulder + (3.5 * L, 0.6 * L)
+    if raised:
+        kp[:, LANDMARKS["right_elbow"]] = shoulder + (0.25 * L, -0.85 * L)
+        kp[:, LANDMARKS["right_wrist"]] = shoulder + (0.45 * L, -1.75 * L)
+    return PoseSequence(kp, seq.fps, seq.width, seq.height)
+
+
+def toss_in_pieces(seq: PoseSequence, rise: float = 4.0):
+    """A toss from the left hand at 0.5 s (the higher the larger rise), lost
+    from sight for a moment on the way, coming down by the right hand at 1.3 s,
+    sent away from there at 1.4 s."""
+    hand, L = wrist(seq, "left_wrist"), torso(seq)
+    top = wrist(seq) + (0.45 * L, -0.35 * L)
+
+    def toss(s):
+        u = s / 0.8
+        return hand[0] + (top[0] - hand[0]) * u, hand[1] + (top[1] - hand[1]) * u - rise * L * s * (
+            0.8 - s
+        )
+
+    def path(t):
+        if 0.5 <= t <= 0.75 or 0.85 <= t <= 1.3:
+            return toss(t - 0.5)
+        if 1.4 <= t <= 1.8:
+            return top[0] + 8 * L * (t - 1.4), top[1] - 2 * L * (t - 1.4)
+        return None
+
+    return blobs_on(path)
+
+
+def in_two_pieces(seq: PoseSequence):
+    """A ball sent away at 1.5 s, slowly, its path lost for 0.15 s on the way."""
+    hand, L = wrist(seq), torso(seq)
+
+    def path(t):
+        s = t - 1.5
+        if 0 <= s <= 0.3 or 0.45 <= s <= 0.8:
+            return hand[0] + 5 * L * s, hand[1] - 0.5 * L - 2 * L * s
+        return None
+
+    return blobs_on(path)
+
+
+def test_a_toss_seen_slanted_and_a_path_seen_in_two_pieces_are_one_hit():
+    seq = standing()
+    rally = ball.Rally(sideways_toss(seq), [seq])
+    events = [e for tr in rally.paths for e in [ball._leaving(tr, rally.poses)] if e]
+    assert len(events) == 2 and not ball._upright(events[0], up=True)
+    # The toss came back to the server: not a hit, the serve is.
+    assert events[0].t < 0.6 and [h.t for h in rally.hits()] == [events[1].t]
+    assert 1.1 <= events[1].t <= 1.4
+    rally = ball.Rally(in_two_pieces(seq), [seq])
+    events = [e for tr in rally.paths for e in [ball._leaving(tr, rally.poses)] if e]
+    assert len(events) == 2 and events[1].t - events[0].t > ball.SAME_PERSON_S
+    assert [h.t for h in rally.hits()] == [events[0].t]
+
+
+def test_a_toss_seen_in_pieces_is_no_hit_before_a_serve():
+    """Lost from sight on the way, a ball is taken to come back to the one who
+    sent it only when they hit it next above their head (a serve): otherwise
+    it may have gone over the net and back."""
+    for raised, rise in ((True, 4.0), (False, 8.0)):
+        seq = serving(raised)
+        rally = ball.Rally(toss_in_pieces(seq, rise), [seq])
+        events = [e for tr in rally.paths for e in [ball._leaving(tr, rally.poses)] if e]
+        events.sort(key=lambda e: e.t)
+        toss, serve = events[0], events[-1]
+        assert len(rally.paths) >= 3 and not ball._upright(toss, up=True)
+        assert not ball._caught(toss, serve, rally.poses)
+        assert ball._above_head(serve, rally.poses) == raised
+        assert [h.t for h in rally.hits()] == ([serve.t] if raised else [toss.t, serve.t])
+
+
 def _rally(seed: int = 2):
     seq, _ = make_rally(DEMO_RALLY, seed=seed)
     shots = analyze(seq, AnalysisConfig()).shots

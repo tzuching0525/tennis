@@ -57,7 +57,7 @@ export function cropAround(points, width, height, current = null) {
   if (!ext) return null;
   const [x0, y0, x1, y1] = ext;
   let side = Math.max(x1 - x0, y1 - y0, 1) * CROP_SCALE;
-  if (side >= FULL_FRAME_SHARE * Math.min(width, height)) return null;
+  if (side >= FULL_FRAME_SHARE * Math.max(width, height)) return null;
   side = Math.max(side, 64);
   if (current) {
     const [cx, cy, cs] = current;
@@ -91,22 +91,23 @@ export const MIN_PRESENCE = 0.25;
 
 // video._people_on_court: people [{ number, frames, sizes (torso lengths) }],
 // dt: seconds a frame. Returns the numbers of those on court, the most seen
-// and largest first.
+// and largest first (the time counts more than the size).
 export function peopleOnCourt(people, dt) {
   const most = Math.max(0, ...people.map((q) => q.frames));
   const median = (xs) => xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)];
   return people.filter((q) => q.frames * dt >= MIN_PERSON_S && q.frames >= MIN_PRESENCE * most)
-    .map((q) => [q.number, q.frames * median(q.sizes)])
+    .map((q) => [q.number, q.frames * Math.sqrt(median(q.sizes))])
     .sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([number]) => number);
 }
 
 // video._joined: the numbers of people the tracker lost and then took for
 // someone new: Map later number -> the earlier one's. people: [{ number,
 // seen: [[t, torso centre x, y, torso length]] in time order }] of everyone
-// it counted. The two were never seen together, the later one was first found
-// within JOIN_S of the earlier one's last time, where they could have run to,
-// about their size.
+// it counted. The two were seen together for at most JOIN_OVERLAP_S, the later
+// one was first found within JOIN_S of the earlier one's last time, where they
+// could have run to, about their size.
 export const JOIN_S = REFIND_S;
+export const JOIN_OVERLAP_S = 0.2;
 export const JOIN_FRAMES = 15;
 
 export function joinedPeople(people) {
@@ -121,11 +122,11 @@ export function joinedPeople(people) {
     let best = null;
     for (const g of groups) {
       const gap = t - g[1];
-      if (gap <= 0 || gap > JOIN_S) continue;
+      if (gap < -JOIN_OVERLAP_S || gap > JOIN_S) continue;
       const tail = Math.max(middle(g[4].slice(-JOIN_FRAMES)), 1);
       const d = Math.hypot(x - g[2], y - g[3]);
       if (!(1 / MAX_GROWTH <= head / tail && head / tail <= MAX_GROWTH)) continue;
-      if (d > (MAX_JUMP + RUN_SPEED * gap) * tail) continue;
+      if (d > (MAX_JUMP + RUN_SPEED * Math.max(gap, 0)) * tail) continue;
       if (best === null || d < best[0]) best = [d, g];
     }
     const last = seen[seen.length - 1];

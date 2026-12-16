@@ -70,9 +70,15 @@ MIN_TRAVEL_PX = 10.0
 SMOOTH = (1.2, 0.15)  # px + share of the step: the start of a track on a parabola
 EDGE = 0.03  # share of the picture along its edges where tracks are not trusted
 SAME_PERSON_S = 0.3  # one hit per person within this
+AGAIN_S = 0.6  # nobody hits twice this soon: a hit of one person this soon after another,
+# its ball starting where that one's was last seen (CAUGHT_S, CAUGHT_REACH), is the same
+# ball's path seen in two pieces
 ONE_AT_A_TIME_S = 0.35  # one hit for everyone within this: the ball nearest a hand
 TOSS_S = 1.6  # the ball sent up, then sent away by the same person this soon: a toss
 TOSS_SLANT = 0.35  # sideways / upwards, at most, of a toss (and downwards, of a bounce)
+CAUGHT_S = 0.4  # a ball seen last this soon before the same person's next hit ...
+CAUGHT_REACH = 2.0  # ... this many torso lengths from where that one starts: it came back
+# to them (a toss, seen going sideways when the camera turns)
 POSE_WITHIN_S = 0.2  # a missing pose is taken from the nearest frame this close
 AWAY_SPEED = 2.0  # torso lengths a second the ball gets farther from a player (or nearer)
 SENT_SCORE = -1.0  # a swing's ball: a track this likely the ball (median score) ...
@@ -82,6 +88,7 @@ BACK_POINTS = 8  # ... this long (candidates) ...
 BACK_TRAVEL = 1.0  # ... over this many torso lengths (not one lying still, the player moving) ...
 COME_BACK_S = 0.3  # ... starting this long after the player's side hit it, at least
 RALLY_S = 4.0  # two hits of a side at most this far apart: the ball went over and back once
+OVER_AND_BACK_S = 0.8  # the ball goes over the net and comes back no sooner (both at the net)
 
 LIMB_RADIUS = 0.2  # torso lengths around the arms, legs and torso: the body, not the ball
 HEAD_RADIUS = 0.45
@@ -643,7 +650,8 @@ class Rally:
         """Who sent the ball away, and when (in time order)."""
         events = [e for tr in self.paths for e in [_leaving(tr, self.poses)] if e is not None]
         events.sort(key=lambda e: (e.t, e.person))
-        events = _not_tosses(_not_down(_one_per_person(events)))
+        events = _not_continued(_not_down(_one_per_person(events)), self.poses)
+        events = _not_tosses(events, self.poses, self.paths)
         kept: list[_Event] = []
         for e in sorted(events, key=lambda e: e.reach):
             if not any(abs(e.t - k.t) <= ONE_AT_A_TIME_S for k in kept):
@@ -806,6 +814,28 @@ def _leaving(track: list[Point], poses: _Poses) -> _Event | None:
     return best
 
 
+def _not_continued(events: list[_Event], poses: _Poses) -> list[_Event]:
+    """Without the hits that are the rest of an earlier hit's ball: the same
+    person within AGAIN_S, starting where it was last seen (_caught)."""
+    out: list[_Event] = []
+    last: list[_Event] = []  # the last piece of each kept hit's ball
+    for e in events:
+        k = next(
+            (
+                k
+                for k, f in enumerate(out)
+                if f.person == e.person and 0 < e.t - f.t <= AGAIN_S and _caught(last[k], e, poses)
+            ),
+            None,
+        )
+        if k is None:
+            out.append(e)
+            last.append(e)
+        else:
+            last[k] = e
+    return out
+
+
 def _one_per_person(events: list[_Event]) -> list[_Event]:
     out: list[_Event] = []
     for e in events:
@@ -826,16 +856,67 @@ def _upright(e: _Event, up: bool) -> bool:
     return (dy < 0 if up else dy > 0) and abs(dx) <= TOSS_SLANT * abs(dy)
 
 
-def _not_tosses(events: list[_Event]) -> list[_Event]:
-    """Without the toss of a serve: the ball sent straight up, then sent away by
-    the same person within TOSS_S."""
+def _not_tosses(events: list[_Event], poses: _Poses, tracks: list[list[Point]]) -> list[_Event]:
+    """Without the toss of a serve: the ball sent straight up, or seen coming
+    back to the same person (_caught), then sent away by them within TOSS_S.
+    A ball seen in pieces (_last_seen) is taken for a toss only when that next
+    hit starts above their head, as a serve does: lost from sight, it may as
+    well have gone over the net and come back."""
     out = []
     for i, e in enumerate(events):
         after = [f for f in events[i + 1 :] if 0 < f.t - e.t <= TOSS_S]
-        if after and after[0].person == e.person and _upright(e, up=True):
-            continue
+        if after and after[0].person == e.person:
+            f = after[0]
+            if _upright(e, up=True) or _caught(e, f, poses):
+                continue
+            end = _last_seen(e, tracks, poses, f.track[0][0])
+            if _above_head(f, poses) and _same_ball(end, f.track[0], f.person, poses):
+                continue
         out.append(e)
     return out
+
+
+def _above_head(f: _Event, poses: _Poses) -> bool:
+    """Whether f's ball starts above the hitter's head."""
+    t, _, y = f.track[0][:3]
+    a = poses.at(f.person, t)
+    return a is not None and bool(np.isfinite(a[0][0]).all()) and y < a[0][0][1]
+
+
+def _caught(e: _Event, f: _Event, poses: _Poses) -> bool:
+    """Whether e's ball was last seen where f's starts, just before: the same
+    ball, back with the person who sent it away."""
+    return _same_ball(e.track[-1], f.track[0], f.person, poses)
+
+
+def _same_ball(end: Point, start: Point, person: int, poses: _Poses) -> bool:
+    """Whether a ball last seen at end is the one seen from start: just after
+    (CAUGHT_S), near (CAUGHT_REACH of the person's torso lengths)."""
+    t0, x0, y0 = end[:3]
+    t1, x1, y1 = start[:3]
+    a = poses.at(person, t1)
+    if a is None or not 0 <= t1 - t0 <= CAUGHT_S:
+        return False
+    return math.hypot(x1 - x0, y1 - y0) <= CAUGHT_REACH * a[1]
+
+
+def _last_seen(e: _Event, tracks: list[list[Point]], poses: _Poses, before: float) -> Point:
+    """Where e's ball was last seen before the time `before`: the end of its
+    track, or of the tracks going on from there (_same_ball: lost for a
+    moment, such as a toss seen going up, then coming down)."""
+    end = e.track[-1]
+    while True:
+        more = next(
+            (
+                tr
+                for tr in tracks
+                if end[0] < tr[0][0] < before and _same_ball(end, tr[0], e.person, poses)
+            ),
+            None,
+        )
+        if more is None:
+            return end
+        end = more[-1]
 
 
 def _not_down(events: list[_Event]) -> list[_Event]:

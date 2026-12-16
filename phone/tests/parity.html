@@ -14,7 +14,7 @@ import { PeopleTracker, cropAround, joinedPeople, peopleOnCourt, searchTiles } f
 import { oneHitAtATime } from '../core/analysis.js';
 import { Match } from '../core/scoring.js';
 import { atContact, findImpacts, soundDelay, videoImpacts } from '../core/sound.js';
-import { BallFinder, candidates as ballCandidates } from '../core/ball.js';
+import { BallFinder, candidates as ballCandidates, hits as ballHits } from '../core/ball.js';
 
 const TOL = 1e-6;
 const FEATURES = ['peak_speed', 'path_length', 'contact_height_max', 'path_angle_deg', 'y_end',
@@ -212,12 +212,14 @@ function checkBallPeople(cases) {
     const cfg = { ...DEFAULT_CONFIG, ...c.config };
     const { results, hits } = analyzePeople(c.people.map(toSequence), cfg, { balls: c.balls });
     const problems = results.flatMap((r, k) => compare({ expected: c.expected.people[k] }, r).map((p) => `person ${k}: ${p}`));
-    const want = c.expected.hits;
-    const gotHits = hits && hits.map((h) => ({ t: h.t, person: h.person, reach: h.reach, track: h.track.length, size: h.size }));
-    if (!want !== !gotHits || (want && (want.length !== gotHits.length
-      || want.some((h, k) => h.person !== gotHits[k].person || h.track !== gotHits[k].track
-        || !close(h.t, gotHits[k].t) || !close(h.reach, gotHits[k].reach) || !close(h.size, gotHits[k].size))))) {
-      problems.push(`hits ${JSON.stringify(gotHits)} != ${JSON.stringify(want)}`);
+    const raw = c.expected.raw ? ballHits(c.balls, c.people.map(toSequence)) : null;
+    for (const [what, want, got] of [['hits', c.expected.hits, hits], ['raw', c.expected.raw, raw]]) {
+      const gotHits = got && got.map((h) => ({ t: h.t, person: h.person, reach: h.reach, track: h.track.length, size: h.size }));
+      if (!want !== !gotHits || (want && (want.length !== gotHits.length
+        || want.some((h, k) => h.person !== gotHits[k].person || h.track !== gotHits[k].track
+          || !close(h.t, gotHits[k].t) || !close(h.reach, gotHits[k].reach) || !close(h.size, gotHits[k].size))))) {
+        problems.push(`${what} ${JSON.stringify(gotHits)} != ${JSON.stringify(want)}`);
+      }
     }
     if (problems.length) failures.push({ name: c.name, problems: problems.slice(0, 6) });
   }
@@ -288,7 +290,7 @@ async function main() {
   for (const c of cases) {
     const cfg = { ...DEFAULT_CONFIG, ...c.config };
     const seq = toSequence(c);
-    const options = { impacts: c.impacts, hits: c.hits };
+    const options = { impacts: c.impacts, hits: c.hits, others: c.others };
     const problems = compare(c, analyze(seq, cfg, options));
     if (problems.length) report.failures.push({ name: c.name, problems: problems.slice(0, 6) });
     // Via the camera-frame path the labels and contact frames must still agree.
