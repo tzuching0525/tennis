@@ -11,7 +11,7 @@
 // the origin, axes as the camera's (x right, y down, z away from the camera).
 
 import { MODEL } from './learned-model.js';
-import { ballHit } from './ball.js';
+import { hits as ballHits, ONE_AT_A_TIME_S } from './ball.js';
 import { atContact, soundDelay } from './sound.js';
 
 export const LANDMARKS = {
@@ -66,7 +66,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   serve_bounce_s: 5.0,
   bounce_quieter_db: 8.0,
   use_ball: true,
-  ball_min_seen: 0.5,
+  ball_min_seen: 0.25,
+  ball_swing_s: 0.45,
+  ball_alone_size: 0.0008,
+  ball_min_with_swing: 0.15,
   reversal_speed_ratio: 0.2,
   max_backswing_s: 0.8,
   max_followthrough_s: 0.8,
@@ -905,7 +908,7 @@ export function makeShot(index, stroke, cls, features, cfg = DEFAULT_CONFIG) {
     swing_speed_ms: null, // estimated from the swing, not measured on the ball
     ball_speed_kmh: null,
     model_inputs: null, // learned.inputs, when the learned models classified it
-    ball_seen: null, // the ball seen leaving the racket (null: not looked for)
+    ball_seen: null, // counted from the ball (null: the ball not used)
   };
 }
 
@@ -959,23 +962,49 @@ export function bySound(candidates, impacts, cfg) {
   return { candidates: used ? kept : candidates, check };
 }
 
-// pipeline.by_ball: the candidates that sent the ball away, and a summary.
-// pose is the cleaned pose as filmed; frames the ball frames (ball.js).
-export function byBall(candidates, frames, pose, cfg) {
-  if (!frames || !cfg.use_ball) return { candidates, check: null };
-  const seen = candidates.map((c) => ballHit(frames, pose, c.features.contact_time_s));
-  const marked = candidates.map((c, k) => ({ ...c, ball_seen: seen[k] }));
-  const kept = marked.filter((c) => c.ball_seen);
-  const share = fasterHalfShare(candidates, seen);
-  const used = kept.length > 0 && share >= cfg.ball_min_seen;
-  const check = {
-    frames: frames.length,
-    confirmed: kept.length,
-    dropped: candidates.length - kept.length,
-    seen: pyRound(share * 100) / 100,
-    used,
-  };
-  return { candidates: used ? kept : marked, check };
+// pipeline.from_ball: one stroke per time the ball was sent away (hits, s),
+// at that time: the nearest swing within cfg.ball_swing_s, else one made at
+// the fastest movement of the hands within that (or at that time if it is not
+// known). seq: the cleaned pose the motion is of.
+export function fromBall(candidates, hits, seq, motion, cfg) {
+  const out = [];
+  const free = [...candidates];
+  const frameAt = (t) => Math.min(Math.max(pyRound(t * seq.fps), 0), seq.n - 1);
+  for (const t of [...hits].sort((a, b) => a - b)) {
+    let cand = null;
+    for (const c of free) {
+      const d = Math.abs(c.features.contact_time_s - t);
+      if (d <= cfg.ball_swing_s && (cand === null || d < Math.abs(cand.features.contact_time_s - t))) cand = c;
+    }
+    if (cand !== null) {
+      free.splice(free.indexOf(cand), 1);
+    } else {
+      const lo = Math.max(0, Math.ceil((t - cfg.ball_swing_s) * seq.fps));
+      const hi = Math.min(motion.dominantSpeed.length, Math.floor((t + cfg.ball_swing_s) * seq.fps) + 1);
+      let frame = frameAt(t);
+      let top = 0;
+      for (let i = lo; i < hi; i++) {
+        const a = motion.dominantSpeed[i]; const b = motion.otherSpeed[i];
+        let v = Number.isNaN(a) ? b : Number.isNaN(b) ? a : Math.max(a, b);
+        if (Number.isNaN(v)) v = 0;
+        if (v > top) { top = v; frame = i; }
+      }
+      cand = candidateAt(seq, motion, frame, cfg);
+    }
+    out.push({ ...cand, features: { ...cand.features, contact_time_s: t, contact_frame: frameAt(t) }, ball_seen: true });
+  }
+  return out.sort((a, b) => a.features.contact_time_s - b.features.contact_time_s);
+}
+
+// pipeline._candidate: the swing with contact at frame contact, classified.
+function candidateAt(seq, motion, contact, cfg) {
+  const features = extractFeatures(motion, contact, cfg);
+  const wrist = wristSpeedMs(seq, motion.orientation, features, cfg);
+  if (cfg.classifier === 'learned') {
+    const inputs = learnedInputs(features, wristsAtContact(seq, motion.orientation, features, wrist, cfg));
+    return { features, wrist, cls: classifyLearned(inputs), inputs };
+  }
+  return { features, wrist, cls: classifySwing(features, cfg), inputs: null };
 }
 
 // pipeline.faster_half_share: the share of the faster half of the candidates
@@ -1038,7 +1067,8 @@ export function serveRoutine(candidates, speed, cfg) {
 // options.view the camera angle (live analysis takes both from a longer
 // stretch than the window it analyses; undefined = estimate here).
 // options.impacts: the soundtrack's impact sounds ([{ t, db }], sound.js);
-// options.balls: the ball frames ([{ t, blobs }], ball.js).
+// options.hits: when the shots are counted from the ball (analyzePeople), the
+// times this person sent it away: each is a shot, other swings are not.
 export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const view = options.view !== undefined ? options.view
     : cfg.view_correction !== 'off' ? estimateView(seq) : null;
@@ -1049,19 +1079,11 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const motion = computeBodyMotion(clean, cfg, options.orientation || null);
   const candidates = [];
   for (const contact of detectSwings(motion, cfg)) {
-    const features = extractFeatures(motion, contact, cfg);
-    if (features.path_length < cfg.min_swing_path) continue;
-    const wrist = wristSpeedMs(clean, motion.orientation, features, cfg);
-    if (cfg.classifier === 'learned') {
-      const inputs = learnedInputs(features, wristsAtContact(clean, motion.orientation, features, wrist, cfg));
-      candidates.push({ features, wrist, cls: classifyLearned(inputs), inputs });
-    } else {
-      candidates.push({ features, wrist, cls: classifySwing(features, cfg), inputs: null });
-    }
+    const c = candidateAt(clean, motion, contact, cfg);
+    if (c.features.path_length >= cfg.min_swing_path) candidates.push(c);
   }
   const swings = candidates.filter((c) => inPicture(shown, c.features.contact_frame, cfg));
   const heard = bySound(swings, options.impacts, cfg);
-  const seen = byBall(heard.candidates, options.balls, shown, cfg);
   // The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
   // estimated from the 2D pose and reads low, so only the comparison applies.
   // Nor are an overhead's and a groundstroke's speeds comparable then: the
@@ -1069,7 +1091,9 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const minMs = clean.world ? cfg.min_wrist_ms : 0;
   if (!clean.world) cfg = { ...cfg, serve_routine_ratio: 0, serve_pause_ratio: 0 };
   const shots = [];
-  for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of realStrokes(seen.candidates, cfg, minMs)) {
+  const strokes = options.hits == null ? realStrokes(heard.candidates, cfg, minMs)
+    : fromBall(heard.candidates, options.hits, clean, motion, cfg);
+  for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of strokes) {
     let stroke = cls.stroke;
     if (stroke === 'overhead' && isServe(features.contact_time_s, wrist, shots, cfg)) stroke = 'serve';
     const shot = makeShot(shots.length, stroke, cls, features, cfg);
@@ -1085,7 +1109,58 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
     shots.push(shot);
   }
   rateByMotion(shots);
-  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected, sound: heard.check, ball: seen.check };
+  return { shots, orientation: motion.orientation, pose: shown, view, view_corrected: corrected, sound: heard.check, ball: null };
+}
+
+// pipeline.analyze_people: everyone on court (people[k] is person k's pose as
+// filmed): their analyses, the shots counted from the ball when it was found
+// in the video (options.balls: the ball frames, ball.js), else from the
+// motion, only one person hitting at a time. A hit counts when the hitter
+// swung then, or when the ball looks next to them (cfg.ball_alone_size); the
+// ball is used when there are enough hits and enough of them came with a
+// swing. Returns { results, hits }: hits are who sent the ball away, when
+// (those that count; null without the ball).
+export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
+  const { balls, ...rest } = options;
+  const byMotion = people.map((seq) => analyze(seq, cfg, { ...rest, hits: null }));
+  if (!balls || !cfg.use_ball) return { results: oneHit(byMotion, cfg), hits: null };
+  const mine = byMotion.map((r) => r.shots.map((s) => s.time_s));
+  const { hits: found, withSwing } = countedHits(ballHits(balls, people), mine, cfg);
+  const swings = together(mine.flat(), ONE_AT_A_TIME_S).length;
+  const used = found.length > 0 && found.length >= cfg.ball_min_seen * swings && withSwing >= cfg.ball_min_with_swing;
+  const check = { hits: found.length, swings, with_swing: pyRound(withSwing * 100) / 100, used };
+  if (!used) return { results: oneHit(byMotion, cfg).map((r) => ({ ...r, ball: check })), hits: found };
+  const results = people.map((seq, k) => ({
+    ...analyze(seq, cfg, { ...rest, hits: found.filter((h) => h.person === k).map((h) => h.t) }),
+    ball: check,
+  }));
+  return { results, hits: found };
+}
+
+// pipeline.counted_hits: the hits that count (with a swing of the hitter
+// within cfg.ball_swing_s, or a ball that looks next to them), and the share
+// of all hits that came with a swing. swings[k]: the times person k swung.
+export function countedHits(hits, swings, cfg) {
+  const swung = hits.map((h) => swings[h.person].some((t) => Math.abs(t - h.t) <= cfg.ball_swing_s));
+  return {
+    hits: hits.filter((h, k) => swung[k] || h.size >= cfg.ball_alone_size),
+    withSwing: hits.length ? swung.filter(Boolean).length / hits.length : 0,
+  };
+}
+
+function oneHit(results, cfg) {
+  const kept = oneHitAtATime(results.map((r) => r.shots), cfg);
+  return results.map((r, k) => ({ ...r, shots: kept[k] }));
+}
+
+// pipeline._together: the times, those within `within` of the one kept before
+// them left out.
+function together(times, within) {
+  const out = [];
+  for (const t of [...times].sort((a, b) => a - b)) {
+    if (!out.length || t - out[out.length - 1] > within) out.push(t);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- resampling

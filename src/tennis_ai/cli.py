@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import sound
 from .config import AnalysisConfig
-from .pipeline import Shot, analyze, analyze_pose
+from .pipeline import Shot, analyze_pose
 
 
 def _width(text: str) -> int:
@@ -112,7 +112,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    from .pipeline import one_hit_at_a_time
+    from .pipeline import analyze_people
     from .video import extract_people, write_annotated_video
 
     cfg = _config_from_args(args)
@@ -131,9 +131,20 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             print(f"骨架資料已存到 {path}（之後可用 analyze-pose 快速重跑）")
     samples = sound.load_sound(args.video)
     impacts = sound.impacts(samples) if samples is not None else None
-    results = [analyze(seq, cfg, impacts) for seq in people]
-    # Only one person hits the ball at a time.
-    kept = one_hit_at_a_time([r.shots for r in results], cfg)
+    results = analyze_people(people, cfg, impacts)
+    kept = [r.shots for r in results]
+    if results[0].ball is not None:
+        check = results[0].ball
+        if check["used"]:
+            print(f"球：看到球被打出去 {check['hits']} 次，擊球數從球算")
+        elif check["hits"] and check["with_swing"] < cfg.ball_min_with_swing:
+            print("球：看到的球大多不是球員打出去的（可能是旁邊球場的球），只用動作判斷")
+        else:
+            print(
+                f"球：只看到球被打出去 {check['hits']} 次（動作找到 {check['swings']} 次揮拍），"
+                "影片裡看不清楚球，只用動作判斷"
+            )
+        print()
     for k, (seq, result, shots) in enumerate(zip(people, results, kept, strict=True)):
         if several:
             print(f"=== 球員{k + 1} ===")
@@ -144,14 +155,6 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 f"擊球聲：確認 {check['confirmed']} 次揮拍，略過 {check['dropped']} 次"
                 if check["used"]
                 else "擊球聲：和揮拍對不上，只用動作判斷"
-            )
-        if result.ball is not None:
-            check = result.ball
-            print(
-                f"球：看到 {check['confirmed']} 次揮拍把球打出去，"
-                f"略過 {check['dropped']} 次沒打到球的動作"
-                if check["used"]
-                else "球：影片裡看不清楚球，只用動作判斷"
             )
         print_shots(shots)
         print()

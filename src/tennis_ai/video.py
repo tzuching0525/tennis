@@ -385,8 +385,8 @@ def extract_people(
 
     Returns one sequence per person found for at least MIN_PERSON_S, the one
     who looks largest (nearest the camera) first; frames where they were not
-    found are NaN. With find_ball, the ball is looked for around each of them
-    as well (PoseSequence.balls, see ball.py).
+    found are NaN. With find_ball, the ball is looked for in the whole picture
+    as well (the same PoseSequence.balls for everyone, see ball.py).
 
     target_fps: process only every n-th frame so that roughly this rate is
     left (a 60 fps phone video at target 30 takes half the time).
@@ -423,7 +423,7 @@ def extract_people(
 
     # Per person number: frame index -> (points, visibility, world).
     found: dict[int, dict[int, Person]] = {}
-    balls: dict[int, BallFinder] = {}
+    finder: BallFinder | None = None
     tracker: PeopleTracker | None = None
     followers = [
         vision.PoseLandmarker.create_from_options(options(vision.RunningMode.VIDEO, FOLLOW_POSES))
@@ -441,6 +441,7 @@ def extract_people(
                 if not width:
                     height, width = frame.shape[:2]
                     tracker = PeopleTracker(width, height, max_people)
+                    finder = BallFinder(width, height) if find_ball else None
                 assert tracker is not None
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 timestamp_ms = int(round(i * 1000.0 / fps))
@@ -467,14 +468,8 @@ def extract_people(
                 here = dict(tracker.update(i / fps, in_crops, searched))
                 for number, person in here.items():
                     found.setdefault(number, {})[i] = person
-                if find_ball:
-                    for number in set(here) | set(balls):
-                        if number not in balls:
-                            balls[number] = BallFinder(width, height)
-                        kp = np.full((NUM_LANDMARKS, 2), np.nan)
-                        if number in here and _torso_size(here[number][0]) >= MIN_BALL_TORSO_PX:
-                            kp = here[number][0]
-                        balls[number].add(i / fps, rgb, kp)
+                if finder is not None:
+                    finder.add(i / fps, rgb)
                 i += 1
                 for _ in range(stride - 1):
                     cap.grab()
@@ -492,6 +487,7 @@ def extract_people(
     if not i:
         raise ValueError(f"No frames could be read from {video_path}")
     assert tracker is not None
+    balls = finder.finish() if finder is not None else None
     counted = [(n, found.get(n, {})) for n in tracker.confirmed()]
     on_court = _people_on_court(
         [(n, [_torso_size(p[0]) for p in frames.values()]) for n, frames in counted], 1 / fps
@@ -512,7 +508,7 @@ def extract_people(
                 height,
                 vis,
                 world,
-                balls[number].finish() if number in balls else None,
+                balls,
             )
         )
     return out
@@ -521,9 +517,6 @@ def extract_people(
 MIN_PERSON_S = 1.0  # people found for less time than this (in all) are left out ...
 MIN_PRESENCE = (
     0.25  # ... and those found for less than this share of the time the most seen one was
-)
-MIN_BALL_TORSO_PX = (
-    30.0  # the ball is not looked for around someone smaller: it would be a pixel or two
 )
 
 

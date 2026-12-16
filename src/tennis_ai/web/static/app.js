@@ -306,11 +306,14 @@ function renderSummary() {
     + (notes.length ? `（${notes.join('；')}）` : '');
 }
 
-// What the ball did (pipeline.by_ball).
+// What the ball did (pipeline.analyze_people).
 function ballNote(check) {
   if (!check) return '';
-  if (!check.used) return '影片裡看不清楚球被打出去，只用動作判斷';
-  return `看到 ${check.confirmed} 次揮拍把球打出去，略過 ${check.dropped} 次沒打到球的動作`;
+  if (!check.used && check.hits && check.with_swing < 0.15) {
+    return '看到的球大多不是球員打出去的（可能是旁邊球場的球），只用動作判斷';
+  }
+  if (!check.used) return `影片裡看不清楚球（只看到球被打出去 ${check.hits} 次，動作找到 ${check.swings} 次揮拍），只用動作判斷`;
+  return `看到球被打出去 ${check.hits} 次，擊球數從球算`;
 }
 
 // What the soundtrack did (pipeline.by_sound).

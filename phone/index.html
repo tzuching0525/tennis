@@ -86,8 +86,8 @@
         <button id="video-upload">上傳到 GitHub</button>
       </div>
       <p class="tip" id="video-upload-status" hidden></p>
-      <p class="tip">橘色圓圈是 app 找到、會動的黃色點（可能是球）；「看到球」表示那一拍看到球被打出去。
-        分析資料只有骨架和黃色點的座標，沒有影像，可以用來找出判斷錯的原因：下載，或上傳到「設定」裡的 GitHub 儲存庫。
+      <p class="tip">線和圓圈是 app 追蹤到的球最近半秒的軌跡（被誰打出去就是誰的顏色）；「看到球」表示那一拍是從球算的。
+        分析資料只有骨架和可能是球的點的座標，沒有影像，可以用來找出判斷錯的原因：下載，或上傳到「設定」裡的 GitHub 儲存庫。
         改了判斷錯的拍之後再上傳一次，會蓋掉同一個檔案。</p>
     </div>
   </section>
@@ -142,7 +142,7 @@
         <select id="set-model"><option value="full">標準</option><option value="lite">快速</option></select></div>
       <div class="field"><label for="set-view">視角校正<small>從側面或高處拍時，把骨架轉成正面/背面來判斷</small></label>
         <select id="set-view"><option value="auto">自動</option><option value="on">一律校正</option><option value="off">關閉</option></select></div>
-      <div class="field"><label for="set-ball">用球確認擊球<small>分析影片時看得到球被打出去，就只算把球打出去的揮拍；看不清楚球時只用動作判斷</small></label>
+      <div class="field"><label for="set-ball">從球算擊球數<small>分析影片時在整個畫面找球，看誰把球打出去，擊球數從球算；看不清楚球時只用動作判斷</small></label>
         <input type="checkbox" id="set-ball" checked></div>
       <div class="field"><label for="set-sound">也用擊球聲確認<small>只算有擊球聲的揮拍；發球前在拍面上拍球也會有聲音，影片配了音樂時不要開</small></label>
         <input type="checkbox" id="set-sound"></div>
@@ -155,7 +155,7 @@
     </div>
     <div class="card">
       <h2>上傳分析資料到 GitHub</h2>
-      <p class="tip">影片結果下面的「上傳到 GitHub」會把分析資料（骨架和黃色點的座標，沒有影像）存進這個儲存庫的
+      <p class="tip">影片結果下面的「上傳到 GitHub」會把分析資料（骨架和可能是球的點的座標，沒有影像）存進這個儲存庫的
         uploads 資料夾。請用<b>私人</b>儲存庫；權杖只存在這支手機上，不會被上傳。</p>
       <div class="field"><label for="gh-repo">儲存庫<small>帳號/名稱，例如 tzuching0525/tennis-uploads</small></label>
         <input type="text" id="gh-repo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="帳號/儲存庫"></div>

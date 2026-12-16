@@ -1,19 +1,20 @@
-"""The ball near the player, and whether swings sent it away (ball.py, pipeline.by_ball)."""
+"""Where the ball is, who sent it away, and shots counted from it (ball.py, analyze_people)."""
+
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from tennis_ai import ball
 from tennis_ai.config import AnalysisConfig
-from tennis_ai.pipeline import analyze
+from tennis_ai.pipeline import analyze, analyze_people
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_ball_frames, make_rally
 
-BALL = (215, 235, 90)  # optic yellow in sunlight
+W, H = 1280, 720
 TREES = (40, 60, 30)
 FENCE = (40, 60, 90)
 COURT = (60, 90, 150)
-W, H = 1280, 720
 
 
 def scene() -> np.ndarray:
@@ -24,56 +25,16 @@ def scene() -> np.ndarray:
     return img
 
 
-def disc(img: np.ndarray, x: float, y: float, r: float, colour=BALL, mix: float = 1.0) -> None:
-    yy, xx = np.ogrid[:H, :W]
-    inside = (xx - x) ** 2 + (yy - y) ** 2 <= r * r
-    img[inside] = (mix * np.array(colour) + (1 - mix) * img[inside]).astype(np.uint8)
+def disc(img: np.ndarray, x: float, y: float, r: float, colour) -> None:
+    yy, xx = np.ogrid[: img.shape[0], : img.shape[1]]
+    img[(xx - x) ** 2 + (yy - y) ** 2 <= r * r] = colour
 
 
-def standing() -> tuple[PoseSequence, np.ndarray]:
-    """A player standing still for 3 s, and their pose."""
-    seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], seed=1)
-    kp = seq.keypoints[0].copy()
-    return PoseSequence(np.repeat(kp[None], 90, axis=0), 30.0, W, H), kp
-
-
-def torso(kp: np.ndarray) -> float:
-    return ball._hip_and_torso(kp)[2]
-
-
-def region(img: np.ndarray, box: ball.Box) -> np.ndarray:
-    import cv2
-
-    cut = img[box.y0 : box.y0 + box.height, box.x0 : box.x0 + box.width]
-    return cv2.resize(cut, box.size, interpolation=cv2.INTER_AREA) if box.scale < 1 else cut
-
-
-def test_a_yellow_ball_is_found_but_not_on_the_body():
-    _, kp = standing()
-    box = ball.ball_box(kp, W, H)
-    L = torso(kp)
-    hand = kp[LANDMARKS["right_wrist"]]
-    img = scene()
-    bx, by = hand[0] + 1.5 * L, hand[1] - 2.0 * L
-    disc(img, bx, by, 0.065 * L)
-    disc(img, *kp[LANDMARKS["left_hip"]], 0.065 * L)  # a yellow logo on the shorts
-    blobs = ball.find_blobs(region(img, box), box, kp)
-    assert len(blobs) == 1
-    assert blobs[0].x == pytest.approx(bx, abs=2) and blobs[0].y == pytest.approx(by, abs=2)
-    assert blobs[0].size == pytest.approx(0.13, abs=0.03)
-
-
-def test_a_blurred_ball_is_found_by_how_it_changed():
-    _, kp = standing()
-    box = ball.ball_box(kp, W, H)
-    L = torso(kp)
-    hand = kp[LANDMARKS["right_wrist"]]
-    before, now, after = scene(), scene(), scene()
-    y = H // 3 + 40  # over the blue fence, where a half-there ball looks grey
-    disc(now, hand[0] + 1.5 * L, y, 0.08 * L, mix=0.5)
-    assert ball.find_blobs(region(now, box), box, kp) == []
-    found = ball.find_blobs(region(now, box), box, kp, region(before, box), region(after, box))
-    assert len(found) == 1 and found[0].x == pytest.approx(hand[0] + 1.5 * L, abs=2)
+def find(frames) -> list[ball.BallFrame]:
+    finder = ball.BallFinder(frames[0].shape[1], frames[0].shape[0])
+    for i, img in enumerate(frames):
+        finder.add(i / 30, img)
+    return finder.finish()
 
 
 def test_both_ways_of_finding_regions_agree():
@@ -83,159 +44,266 @@ def test_both_ways_of_finding_regions_agree():
         assert sorted(ball.components(mask)) == sorted(ball.components(mask, fast=False))
 
 
-def test_the_region_follows_the_player_only_when_needed():
-    _, kp = standing()
-    box = ball.ball_box(kp, W, H)
-    L = torso(kp)
-    assert box.scale == pytest.approx(min(1.0, ball.TORSO_PX / L))
-    assert ball.ball_box(kp + (0.3 * L, 0), W, H, box) is box
-    assert ball.ball_box(kp + (2.0 * L, 0), W, H, box) is not box
-    assert ball.ball_box(np.full_like(kp, np.nan), W, H) is None
+def test_the_phone_has_the_same_net():
+    assert ball.PHONE_NET.read_text(encoding="utf-8") == ball.phone_net()
 
 
-def film(path, kp, frames=45):
-    """Frames of the scene with the ball at path(t) (None: not there)."""
-    for i in range(frames):
+def test_the_ball_is_found_and_told_from_other_things_that_moved():
+    """A yellow ball and a white one (far away, its colour lost) are kept, where
+    they are; a grey square moving as fast, a red ball and a big blob are not."""
+    frames = []
+    for i in range(12):
         img = scene()
-        p = path(i / 30)
-        if p is not None:
-            disc(img, *p, 0.065 * torso(kp))
-        yield i, img
+        disc(img, 300 + 12 * i, 500 - 4 * i, 3, (215, 235, 90))
+        disc(img, 900 - 10 * i, 300, 2.5, (245, 250, 245))
+        img[600:618, 100 + 12 * i : 118 + 12 * i] = (200, 200, 200)
+        disc(img, 600 + 12 * i, 650, 4, (230, 60, 60))
+        disc(img, 700, 450 + 12 * i, 30, (230, 230, 120))
+        frames.append(img)
+    found = find(frames)
+    assert [f.t for f in found] == pytest.approx([i / 30 for i in range(12)])
+    looked = found[ball.GAP : -ball.GAP]
+    assert all(not f.blobs for f in found[: ball.GAP] + found[-ball.GAP :])
+    for k, f in enumerate(looked, start=ball.GAP):
+        ok = [b for b in f.blobs if b.score > 0]
+        want = sorted([(300 + 12 * k, 500 - 4 * k), (900 - 10 * k, 300)])
+        assert sorted((round(b.x), round(b.y)) for b in ok) == want, k
 
 
-def ball_frames(seq, kp, path):
-    finder = ball.BallFinder(W, H)
-    for i, img in film(path, kp):
-        finder.add(i / 30, img, kp)
-    return finder.finish()
+def test_the_camera_moving_makes_no_ball():
+    rng = np.random.default_rng(1)
+    big = rng.integers(0, 256, (H // 8 + 8, W // 8 + 8, 3)).astype(np.uint8)
+    big = np.kron(big, np.ones((8, 8, 1), np.uint8))  # blocks of 8 x 8 pixels
+    frames = [big[2 * i : 2 * i + H, 3 * i : 3 * i + W] for i in range(10)]
+    assert not any(f.blobs for f in find(frames))
 
 
-def test_a_ball_hit_away_from_the_racket():
-    seq, kp = standing()
-    L = torso(kp)
-    hand = kp[LANDMARKS["right_wrist"]]
-    contact = 0.7
-    top = hand + (0.0, -1.0 * L)
-
-    def served(t):
-        dt = t - contact
-        if dt < 0:  # the toss coming down
-            return top[0], top[1] + 5 * L * dt
-        return top[0] + 25 * L * dt, top[1] - 8 * L * dt
-
-    frames = ball_frames(seq, kp, served)
-    assert ball.hit(frames, seq, contact)
-    assert ball.hit(frames, seq, contact - 0.15)  # the pose's contact is often early
-    assert not ball.hit(frames, seq, contact + 1.0)
+def test_a_frame_too_big_is_looked_at_scaled_down():
+    img = np.zeros((1080, 1920, 3), np.uint8)
+    img[:] = COURT
+    frames = []
+    for i in range(8):
+        f = img.copy()
+        disc(f, 600 + 18 * i, 700, 4, (215, 235, 90))
+        frames.append(f)
+    found = find(frames)
+    blobs = [b for f in found for b in f.blobs]
+    assert blobs and all(b.score > 0 for b in blobs)
+    k = ball.GAP
+    assert found[k].blobs[0].x == pytest.approx(600 + 18 * k, abs=1.5)
+    assert found[k].blobs[0].y == pytest.approx(700, abs=1.5)
 
 
-def test_a_ball_hit_is_seen_when_frames_are_skipped():
-    """A busy phone skips a frame now and then: the ball's path is followed by time."""
-    seq, kp = standing()
-    L = torso(kp)
-    hand = kp[LANDMARKS["right_wrist"]]
-    contact = 0.7
-    top = hand + (0.0, -1.0 * L)
+def standing(dx: float = 0.0) -> PoseSequence:
+    """A player standing still for 4 s, dx pixels to the side."""
+    seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], seed=1)
+    kp = seq.keypoints[0] + (dx, 0.0)
+    return PoseSequence(np.repeat(kp[None], 120, axis=0), 30.0, W, H)
 
-    def served(t):
-        dt = t - contact
-        if dt < 0:
-            return top[0], top[1] + 5 * L * dt
-        return top[0] + 25 * L * dt, top[1] - 8 * L * dt
 
-    frames = ball_frames(seq, kp, served)
-    for every in (3, 4):  # every third or fourth frame missing, starting here and there
+def blobs_on(path, frames: int = 120, fps: float = 30.0) -> list[ball.BallFrame]:
+    """Ball frames with the ball at path(t) (None: not there)."""
+    out = []
+    for k in range(frames):
+        p = path(k / fps)
+        out.append(ball.BallFrame(k / fps, () if p is None else (ball.Blob(*p, 40.0, 3.0),)))
+    return out
+
+
+def wrist(seq: PoseSequence, name: str = "right_wrist") -> np.ndarray:
+    return seq.keypoints[0][LANDMARKS[name]]
+
+
+def torso(seq: PoseSequence) -> float:
+    return ball._hip_and_torso(seq.keypoints[0])[2]
+
+
+def sent_away(seq: PoseSequence, at: float, vx: float = 10.0, vy: float = -3.0):
+    """The ball leaving the right hand at `at` (torso lengths a second)."""
+    hand, L = wrist(seq), torso(seq)
+
+    def path(t):
+        if not 0 <= t - at <= 0.4:
+            return None
+        return hand[0] + vx * L * (t - at), hand[1] - 0.5 * L + vy * L * (t - at)
+
+    return path
+
+
+def test_a_hit_is_given_to_who_sent_the_ball_away():
+    left, right = standing(-350.0), standing(250.0)
+    frames = blobs_on(sent_away(right, 1.5))
+    hits = ball.hits(frames, [left, right])
+    # When it left: the track followed back to the hand.
+    assert [h.person for h in hits] == [1] and 1.25 <= hits[0].t <= 1.5
+    assert hits[0].reach < 1.0 and len(hits[0].track) >= ball.MIN_TRACK
+    assert ball.hits(frames, [left]) == []  # nobody there to hit it
+    assert ball.hits([], [left]) == [] and ball.hits(frames, []) == []
+
+
+def test_a_hit_is_seen_when_frames_are_skipped():
+    """A busy phone skips a frame now and then: the ball is followed by time."""
+    seq = standing()
+    frames = blobs_on(sent_away(seq, 1.5))
+    for every in (3, 4):
         for skip in range(every):
             some = [f for k, f in enumerate(frames) if k % every != skip]
-            assert ball.hit(some, seq, contact), (every, skip)
-    # Not when the frames are too far apart to join.
-    assert not ball.hit(frames[::3], seq, contact)
+            assert len(ball.hits(some, [seq])) == 1, (every, skip)
+    assert ball.hits(frames[::4], [seq]) == []  # too far apart to join
 
 
-def test_a_ball_coming_down_and_caught_or_bounced_is_not_hit():
-    seq, kp = standing()
-    L = torso(kp)
-    hand = kp[LANDMARKS["left_wrist"]]
-    contact = 0.7
+def test_tosses_bounces_and_balls_coming_in_are_not_hits():
+    seq = standing()
+    hand, L = wrist(seq, "left_wrist"), torso(seq)
+    served = sent_away(seq, 2.0)
 
-    def caught(t):  # tossed and caught: up and down at the toss's speed
-        dt = t - contact
-        return hand[0], hand[1] - 2 * L + 3 * L * dt * dt * 4
+    def serve(t):  # bounced at 0.3 s, tossed at 1.2 s, hit at 2.0 s
+        x = hand[0] - 0.4 * L  # in front of the body, not along the arm
+        if 0.3 <= t <= 0.6:
+            return x, hand[1] + 8 * L * (t - 0.3)
+        if 1.2 <= t <= 1.5:
+            return x, hand[1] - 8 * L * (t - 1.2)
+        return served(t)
 
-    assert not ball.hit(ball_frames(seq, kp, caught), seq, contact)
-    feet = kp[LANDMARKS["left_ankle"]]
+    assert [round(h.t) for h in ball.hits(blobs_on(serve), [seq])] == [2]
+    # Without the serve the toss is the ball sent away; the ball sent straight
+    # down (bounced) never is.
+    toss = blobs_on(lambda t: serve(t) if t < 1.6 else None)
+    assert [round(h.t, 1) for h in ball.hits(toss, [seq])] == [1.2]
+    bounce = blobs_on(lambda t: serve(t) if t < 1.0 else None)
+    assert ball.hits(bounce, [seq]) == []
 
-    def bounced(t):  # dropped, bounced near the feet, caught again
-        dt = abs(t - contact)
-        return hand[0] + 0.5 * L, feet[1] - 0.2 * L - 6 * L * dt
+    def caught(t):  # coming down into the hand
+        return (hand[0], hand[1] - 3 * L + 6 * L * t) if t <= 0.5 else None
 
-    assert not ball.hit(ball_frames(seq, kp, bounced), seq, contact)
-    assert not ball.hit(ball_frames(seq, kp, lambda t: None), seq, contact)
+    assert ball.hits(blobs_on(caught), [seq]) == []
+    feet = seq.keypoints[0][LANDMARKS["left_ankle"]]
+
+    def rolling(t):  # along the ground at the feet
+        return feet[0] + 4 * L * t - L, feet[1] + 0.1 * L
+
+    assert ball.hits(blobs_on(rolling), [seq]) == []
 
 
-def test_balls_lying_still_are_not_hit():
-    seq, kp = standing()
-    L = torso(kp)
-    hand = kp[LANDMARKS["right_wrist"]]
-    frames = ball_frames(seq, kp, lambda t: (hand[0] + L, hand[1] - L))
-    assert any(f.blobs for f in frames)
-    assert not ball.hit(frames, seq, 0.7)
+def test_balls_lying_still_or_unlikely_are_not_hits():
+    seq = standing()
+    hand, L = wrist(seq), torso(seq)
+    assert ball.hits(blobs_on(lambda t: (hand[0] + L, hand[1] - L)), [seq]) == []
+    frames = blobs_on(sent_away(seq, 1.5))
+    unlikely = [
+        ball.BallFrame(f.t, tuple(ball.Blob(b.x, b.y, b.area, -3.0) for b in f.blobs))
+        for f in frames
+    ]
+    assert ball.hits(unlikely, [seq]) == []  # no likely ball to start a track from
+
+
+def test_only_one_hit_at_a_time():
+    """Two people the ball passes near at once: the one nearest the ball."""
+    a, b = standing(0.0), standing(40.0)
+    hits = ball.hits(blobs_on(sent_away(a, 1.5)), [a, b])
+    assert len(hits) == 1 and hits[0].person == 0
 
 
 def _rally(seed: int = 2):
     seq, _ = make_rally(DEMO_RALLY, seed=seed)
     shots = analyze(seq, AnalysisConfig()).shots
-    by_speed = sorted(range(len(shots)), key=lambda k: shots[k].swing_speed_ms)
-    return seq, [s.time_s for s in shots], by_speed
+    return seq, [s.time_s for s in shots]
 
 
-def test_swings_that_do_not_send_the_ball_away_are_dropped():
-    seq, contacts, by_speed = _rally()
-    hit = sorted(by_speed[2:])  # all but the two slowest swings
-    frames = make_ball_frames(seq, [contacts[k] for k in hit], still=[(80, 60), (1200, 650)])
-    result = analyze(seq, AnalysisConfig(), balls=frames)
-    assert [s.time_s for s in result.shots] == [contacts[k] for k in hit]
-    assert result.ball == {
-        "frames": len(frames),
-        "confirmed": len(hit),
-        "dropped": 2,
-        "seen": 1.0,
-        "used": True,
-    }
-    # Taken from the pose when not given.
-    seq.balls = frames
-    assert [s.time_s for s in analyze(seq, AnalysisConfig()).shots] == [contacts[k] for k in hit]
+def test_shots_are_counted_from_the_ball():
+    seq, contacts = _rally()
+    hit = contacts[2:]  # the first two swings sent nothing away
+    seq.balls = make_ball_frames(seq, hit, still=[(80, 60), (1200, 650)])
+    result = analyze_people([seq])[0]
+    assert [s.time_s for s in result.shots] == pytest.approx(hit, abs=0.25)
+    assert all(s.ball_seen for s in result.shots)
+    check = {"hits": len(hit), "swings": len(contacts), "with_swing": 1.0, "used": True}
+    assert result.ball == check
+    want = [s.label() for s in analyze(seq, AnalysisConfig()).shots[2:]]
+    assert [s.label() for s in result.shots] == want
 
 
-def test_the_ball_is_ignored_unless_seen_in_most_swings():
-    seq, contacts, by_speed = _rally()
-    few = make_ball_frames(seq, [contacts[k] for k in sorted(by_speed[-2:])])
-    result = analyze(seq, AnalysisConfig(), balls=few)
+def test_a_hit_without_a_swing_is_a_shot_too():
+    seq, contacts = _rally()
+    between = (contacts[3] + contacts[4]) / 2
+    seq.balls = make_ball_frames(seq, [*contacts, between])
+    times = [s.time_s for s in analyze_people([seq])[0].shots]
+    assert len(times) == len(contacts) + 1
+    assert min(abs(t - between) for t in times) < 0.25
+
+
+def test_balls_passing_far_behind_are_not_hits():
+    """Balls of another court passing the player between the swings: small
+    ones are not hits; when most hits come without a swing, the motion counts."""
+    seq, contacts = _rally()
+    between = [(a + b) / 2 for a, b in zip(contacts, contacts[1:], strict=False)]
+    real, passing = make_ball_frames(seq, contacts), make_ball_frames(seq, between)
+
+    def both(frames, others, area):
+        return [
+            ball.BallFrame(f.t, f.blobs + tuple(replace(b, area=area) for b in g.blobs))
+            for f, g in zip(frames, others, strict=True)
+        ]
+
+    seq.balls = both(real, passing, 1.0)  # far away: a few pixels
+    result = analyze_people([seq])[0]
+    assert [s.time_s for s in result.shots] == pytest.approx(contacts, abs=0.25)
+    assert result.ball["hits"] == len(contacts) and result.ball["with_swing"] < 0.6
+    seq.balls = both(make_ball_frames(seq, contacts[:1]), passing, 40.0)
+    result = analyze_people([seq])[0]
+    assert not result.ball["used"] and result.ball["with_swing"] < 0.15
     assert [s.time_s for s in result.shots] == contacts
-    assert result.ball["used"] is False and result.ball["confirmed"] == 2
-    assert result.ball["seen"] < AnalysisConfig().ball_min_seen
-    none = make_ball_frames(seq, [])
-    assert len(analyze(seq, AnalysisConfig(), balls=none).shots) == len(contacts)
-    all_hit = make_ball_frames(seq, contacts)
-    result = analyze(seq, AnalysisConfig(use_ball=False), balls=all_hit)
+
+
+def test_without_enough_of_the_ball_the_motion_counts():
+    seq, contacts = _rally()
+    seq.balls = make_ball_frames(seq, contacts[:2])
+    result = analyze_people([seq])[0]
+    assert [s.time_s for s in result.shots] == contacts
+    assert result.ball == {"hits": 2, "swings": len(contacts), "with_swing": 1.0, "used": False}
+    assert all(s.ball_seen is None for s in result.shots)
+    seq.balls = make_ball_frames(seq, [])
+    assert [s.time_s for s in analyze_people([seq])[0].shots] == contacts
+    seq.balls = make_ball_frames(seq, contacts[2:])
+    result = analyze_people([seq], AnalysisConfig(use_ball=False))[0]
     assert len(result.shots) == len(contacts) and result.ball is None
-    assert analyze(seq, AnalysisConfig()).ball is None
+    seq.balls = None
+    assert analyze_people([seq])[0].ball is None
 
 
-def test_serve_practice_keeps_only_the_serves():
-    """Serves, with the ball bounced a few seconds before each (no ball sent away)."""
+def test_serve_practice_counts_the_serves_only():
+    """Swings between the serves that hit nothing; before each serve the ball
+    is bounced and tossed."""
     specs = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
     seq, _ = make_rally(specs, interval_s=3.0, seed=4)
-    cfg = AnalysisConfig()
-    contacts = [s.time_s for s in analyze(seq, cfg).shots]
+    contacts = [s.time_s for s in analyze(seq, AnalysisConfig()).shots]
     assert len(contacts) == 6
-    result = analyze(seq, cfg, balls=make_ball_frames(seq, contacts[1::2]))
-    assert [s.time_s for s in result.shots] == contacts[1::2]
+    serves = contacts[1::2]
+    seq.balls = make_ball_frames(
+        seq, serves, tossed=[t - 0.8 for t in serves], bounced=[t - 2.5 for t in serves]
+    )
+    result = analyze_people([seq])[0]
+    assert [s.time_s for s in result.shots] == pytest.approx(serves, abs=0.25)
     assert [s.stroke for s in result.shots] == ["serve", "serve", "serve"]
 
 
+def test_everyone_gets_their_own_hits():
+    near, _ = make_rally(DEMO_RALLY, seed=2)
+    far = PoseSequence(near.keypoints * 0.5 + (-50.0, 20.0), near.fps, near.width, near.height)
+    a = [s.time_s for s in analyze(near, AnalysisConfig()).shots]
+    b = [s.time_s for s in analyze(far, AnalysisConfig()).shots]
+    hits_a, hits_b = a[::2], b[1::2]  # in turns
+    frames = make_ball_frames(near, hits_a)
+    other = make_ball_frames(far, hits_b, leave_torso_per_s=20.0)
+    both = [ball.BallFrame(f.t, f.blobs + g.blobs) for f, g in zip(frames, other, strict=False)]
+    near.balls = far.balls = both
+    first, second = analyze_people([near, far])
+    assert [s.time_s for s in first.shots] == pytest.approx(hits_a, abs=0.25)
+    assert [s.time_s for s in second.shots] == pytest.approx(hits_b, abs=0.25)
+
+
 def test_ball_frames_are_saved_with_the_pose(tmp_path):
-    seq, contacts, _ = _rally()
+    seq, contacts = _rally()
     seq.balls = make_ball_frames(seq, contacts[:4], still=[(80, 60)])
     seq.save(tmp_path / "p.npz")
     back = PoseSequence.load(tmp_path / "p.npz")
@@ -245,7 +313,7 @@ def test_ball_frames_are_saved_with_the_pose(tmp_path):
     assert PoseSequence.load(tmp_path / "q.npz").balls is None
 
 
-def test_a_phone_analysis_file_is_read_back(tmp_path):
+def test_a_phone_analysis_file_is_read_back(tmp_path, capsys):
     """scripts/phone_data.py: the phone's poses and ball spots give the same shots."""
     import importlib.util
     import json
@@ -256,47 +324,41 @@ def test_a_phone_analysis_file_is_read_back(tmp_path):
     phone_data = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(phone_data)
 
-    seq, contacts, _ = _rally()
+    seq, contacts = _rally()
     balls = make_ball_frames(seq, contacts[2:])
     names = list(LANDMARKS)  # the phone's JOINT_NAMES
     index = [LANDMARKS[name] for name in names]
     frames = [
         [i / seq.fps, seq.keypoints[i, index].ravel().tolist(), None] for i in range(seq.num_frames)
     ]
+    nobody = [[t, None, None] for t, _, _ in frames]
     data = {
         "kind": "tennis-phone-analysis",
+        "version": 3,
+        "name": "a.mp4",
         "fps": seq.fps,
         "width": seq.width,
         "height": seq.height,
         "duration": (seq.num_frames - 1) / seq.fps,
         "joints": names,
         "config": {"handedness": "auto"},
-        "frames": frames,
-        "balls": [[f.t, [[b.x, b.y, b.size, b.aspect] for b in f.blobs]] for f in balls],
-        "shots": [],
-    }
-    (tmp_path / "a.json").write_text(json.dumps(data), encoding="utf-8")
-    back, back_balls, _ = phone_data.load(tmp_path / "a.json")
-    assert back_balls == balls
-    cfg = phone_data.config(data)
-    want = [s.time_s for s in analyze(seq, cfg, balls=balls).shots]
-    assert [s.time_s for s in analyze(back, cfg, balls=back_balls).shots] == want
-    assert want == contacts[2:]
-    # Version 2: a list of players, each with their frames and ball spots.
-    nobody = [[t, None, None] for t, _, _ in frames]
-    two = {
-        **{k: v for k, v in data.items() if k not in ("frames", "balls")},
-        "version": 2,
-        "players": [
-            {"p": 1, "frames": nobody, "balls": None},
-            {"p": 2, "frames": frames, "balls": data["balls"]},
-        ],
+        "players": [{"p": 1, "frames": frames}, {"p": 2, "frames": nobody}],
+        "balls": [[f.t, [[b.x, b.y, b.area, b.score] for b in f.blobs]] for f in balls],
         "shots": [{"t": 1.0, "p": 1, "key": "serve||"}, {"t": 2.0, "p": 2, "key": "serve||"}],
     }
-    (tmp_path / "b.json").write_text(json.dumps(two), encoding="utf-8")
-    assert phone_data.players(tmp_path / "b.json") == 2
-    second, second_balls, mine = phone_data.load(tmp_path / "b.json", 2)
-    assert second_balls == balls and [s["t"] for s in mine["shots"]] == [2.0]
-    assert [s.time_s for s in analyze(second, cfg, balls=second_balls).shots] == want
-    first, first_balls, _ = phone_data.load(tmp_path / "b.json", 1)
-    assert first_balls is None and analyze(first, cfg).shots == []
+    (tmp_path / "a.json").write_text(json.dumps(data), encoding="utf-8")
+    assert phone_data.players(tmp_path / "a.json") == 2
+    back, back_balls, mine = phone_data.load(tmp_path / "a.json", 1)
+    assert back_balls == balls and [s["t"] for s in mine["shots"]] == [1.0]
+    cfg = phone_data.config(data)
+    back.balls = back_balls
+    seq.balls = balls
+    want = [s.time_s for s in analyze_people([seq], cfg)[0].shots]
+    assert [s.time_s for s in analyze_people([back], cfg)[0].shots] == want
+    assert want == pytest.approx(contacts[2:], abs=0.25)
+    phone_data.report(tmp_path / "a.json", hits=True)
+    assert "sent away" in capsys.readouterr().out
+    # An older file: its ball spots are left out.
+    old = {**data, "version": 2}
+    (tmp_path / "b.json").write_text(json.dumps(old), encoding="utf-8")
+    assert phone_data.load(tmp_path / "b.json", 1)[1] is None

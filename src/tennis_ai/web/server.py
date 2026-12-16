@@ -34,7 +34,7 @@ from .. import learned, sound
 from ..classify import SIDES, SPINS, explain_swing, shot_label
 from ..config import AnalysisConfig
 from ..evaluation import TruthShot, evaluate
-from ..pipeline import analyze
+from ..pipeline import analyze_people
 from ..pose import LANDMARKS, SKELETON_EDGES, PoseSequence
 from ..scoring import Match, MatchFormat
 
@@ -106,7 +106,7 @@ def build_result(
     truth: list[TruthShot] | None = None,
     impacts: list[sound.Impact] | None = None,
 ) -> dict:
-    result = analyze(seq, cfg, impacts)
+    result = analyze_people([seq], cfg, impacts)[0]
     orient = result.orientation
     other_arm = "left" if orient.racket_arm == "right" else "right"
     shots = []

@@ -106,7 +106,7 @@ class PoseSequence:
         from .ball import frames_to_array
 
         times, rows = frames_to_array(self.balls)
-        return {"ball_times": times, "ball_blobs": rows}
+        return {"ball_frames": times, "ball_candidates": rows}
 
     @classmethod
     def load(cls, path: str | Path) -> PoseSequence:
@@ -114,10 +114,10 @@ class PoseSequence:
             vis = data["visibility"]
             world = data["world"] if "world" in data else np.empty(0)
             balls = None
-            if "ball_times" in data:
+            if "ball_frames" in data:  # (files with ball_times are from an older ball finder)
                 from .ball import frames_from_array
 
-                balls = frames_from_array(data["ball_times"], data["ball_blobs"])
+                balls = frames_from_array(data["ball_frames"], data["ball_candidates"])
             return cls(
                 keypoints=data["keypoints"],
                 fps=float(data["fps"]),

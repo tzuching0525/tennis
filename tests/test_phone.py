@@ -2,8 +2,9 @@
 
 The JavaScript port runs in a headless Chromium browser (Edge or Chrome) on
 the same pose sequences as tennis_ai.pipeline.analyze, and every shot is
-compared; so are the crop helpers and the people tracker of video.py and
-the match scoring.
+compared; so are the shots of several people counted from the ball
+(analyze_people), the ball candidates found in pictures (ball.py), the crop
+helpers and the people tracker of video.py and the match scoring.
 Skipped when no such browser is installed.
 """
 
@@ -16,7 +17,7 @@ import os
 import shutil
 import subprocess
 import threading
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,13 @@ from browser_page import page_result
 
 from tennis_ai import ball, sound, video
 from tennis_ai.config import AnalysisConfig
-from tennis_ai.pipeline import analyze, one_hit_at_a_time
+from tennis_ai.pipeline import (
+    Analysis,
+    analyze,
+    analyze_people,
+    counted_hits,
+    one_hit_at_a_time,
+)
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.scoring import Match, MatchFormat
 from tennis_ai.synthetic import (
@@ -70,15 +77,8 @@ def _clean(value):
     return value
 
 
-def fixture_case(
-    name: str,
-    seq: PoseSequence,
-    cfg: AnalysisConfig,
-    impacts: list[sound.Impact] | None = None,
-    balls: list[ball.BallFrame] | None = None,
-) -> dict:
-    """One pose sequence (impact sounds, ball frames) with what the Python pipeline makes of it."""
-    result = analyze(seq, cfg, impacts, balls)
+def _pose_json(seq: PoseSequence) -> dict:
+    """A pose sequence as parity.html reads it (joints by name, image pixels)."""
     joints = {
         joint: {"x": seq.keypoints[:, i, 0].tolist(), "y": seq.keypoints[:, i, 1].tolist()}
         for joint, i in LANDMARKS.items()
@@ -89,6 +89,36 @@ def fixture_case(
             joint: {axis: seq.world[:, i, c].tolist() for c, axis in enumerate("xyz")}
             for joint, i in LANDMARKS.items()
         }
+    return {
+        "fps": seq.fps,
+        "width": seq.width,
+        "height": seq.height,
+        "n": seq.num_frames,
+        "joints": joints,
+        "world": world,
+    }
+
+
+def _config_json(cfg: AnalysisConfig) -> dict:
+    keys = (
+        "handedness",
+        "camera_view",
+        "view_correction",
+        "classifier",
+        "use_sound",
+        "use_ball",
+        "ball_min_seen",
+        "ball_swing_s",
+        "serve_routine_s",
+        "serve_routine_ratio",
+        "max_off_frame",
+        "serve_pause_ratio",
+    )
+    return {k: getattr(cfg, k) for k in keys}
+
+
+def _expected(result: Analysis) -> dict:
+    """What the Python pipeline made of a pose sequence."""
     shots = [
         {
             "contact_frame": s.contact_frame,
@@ -106,44 +136,82 @@ def fixture_case(
         for s in result.shots
     ]
     view = result.view
+    return {
+        "orientation": {
+            "racket_arm": result.orientation.racket_arm,
+            "forehand_sign": result.orientation.forehand_sign,
+        },
+        "view": None if view is None else {"yaw_deg": view.yaw_deg, "elev_deg": view.elev_deg},
+        "view_corrected": result.view_corrected,
+        "sound": result.sound,
+        "ball": result.ball,
+        "shots": shots,
+    }
+
+
+def fixture_case(
+    name: str,
+    seq: PoseSequence,
+    cfg: AnalysisConfig,
+    impacts: list[sound.Impact] | None = None,
+    hits: list[float] | None = None,
+) -> dict:
+    """One pose sequence (impact sounds, the times the ball was sent away) with
+    what the Python pipeline makes of it."""
+    result = analyze(seq, cfg, impacts, hits)
     return _clean(
         {
             "name": name,
-            "fps": seq.fps,
-            "width": seq.width,
-            "height": seq.height,
-            "n": seq.num_frames,
-            "joints": joints,
-            "world": world,
+            **_pose_json(seq),
             "impacts": None if impacts is None else [asdict(i) for i in impacts],
-            "balls": None
-            if balls is None
-            else [{"t": f.t, "blobs": [asdict(b) for b in f.blobs]} for f in balls],
-            "config": {
-                "handedness": cfg.handedness,
-                "camera_view": cfg.camera_view,
-                "view_correction": cfg.view_correction,
-                "classifier": cfg.classifier,
-                "use_sound": cfg.use_sound,
-                "use_ball": cfg.use_ball,
-                "ball_min_seen": cfg.ball_min_seen,
-                "serve_routine_s": cfg.serve_routine_s,
-                "serve_routine_ratio": cfg.serve_routine_ratio,
-                "max_off_frame": cfg.max_off_frame,
-                "serve_pause_ratio": cfg.serve_pause_ratio,
-            },
+            "hits": hits,
+            "config": _config_json(cfg),
+            "expected": _expected(result),
+        }
+    )
+
+
+def _frames_json(frames: list[ball.BallFrame] | None) -> list[dict] | None:
+    if frames is None:
+        return None
+    return [{"t": f.t, "blobs": [asdict(b) for b in f.blobs]} for f in frames]
+
+
+def people_case(
+    name: str,
+    people: list[PoseSequence],
+    cfg: AnalysisConfig,
+    balls: list[ball.BallFrame] | None,
+) -> dict:
+    """Several people on court and the ball frames, with what analyze_people
+    makes of them (and the hits that count, ball.hits and counted_hits)."""
+    people = [PoseSequence(p.keypoints, p.fps, p.width, p.height, world=p.world) for p in people]
+    people[0].balls = balls
+    results = analyze_people(people, cfg)
+    found = None
+    if balls is not None and cfg.use_ball:
+        swings = [[s.time_s for s in analyze(p, cfg).shots] for p in people]
+        found = counted_hits(ball.hits(balls, people), swings, cfg)[0]
+    return _clean(
+        {
+            "name": name,
+            "people": [_pose_json(p) for p in people],
+            "balls": _frames_json(balls),
+            "config": _config_json(cfg),
             "expected": {
-                "orientation": {
-                    "racket_arm": result.orientation.racket_arm,
-                    "forehand_sign": result.orientation.forehand_sign,
-                },
-                "view": None
-                if view is None
-                else {"yaw_deg": view.yaw_deg, "elev_deg": view.elev_deg},
-                "view_corrected": result.view_corrected,
-                "sound": result.sound,
-                "ball": result.ball,
-                "shots": shots,
+                "people": [_expected(r) for r in results],
+                "hits": None
+                if found is None
+                else [
+                    {
+                        "t": h.t,
+                        "person": h.person,
+                        "reach": h.reach,
+                        "track": len(h.track),
+                        "size": h.size,
+                    }
+                    for h in found
+                ],
             },
         }
     )
@@ -157,8 +225,8 @@ def run_parity(
     scoring: list[dict] | None = None,
     sounds: list[dict] | None = None,
     files: list[dict] | None = None,
-    boxes: list[dict] | None = None,
-    blobs: list[dict] | None = None,
+    pictures: list[dict] | None = None,
+    ball_people: list[dict] | None = None,
     people: dict | None = None,
 ) -> dict:
     """Run phone/tests/parity.html on the cases; returns its report.
@@ -172,8 +240,8 @@ def run_parity(
         "scoring": scoring or [],
         "sounds": sounds or [],
         "files": files or [],
-        "boxes": boxes or [],
-        "blobs": blobs or [],
+        "pictures": pictures or [],
+        "ball_people": ball_people or [],
         "people": people or {"trackers": [], "on_court": [], "one_hit": []},
     }
     fixtures.write_text(json.dumps(data), encoding="utf-8")
@@ -270,36 +338,21 @@ def _synthetic_cases() -> list[dict]:
     stray = [sound.Impact(c + 1.5, -15.0) for c in contacts]
     cases.append(fixture_case("sound-unrelated", seq, on, stray))
     cases.append(fixture_case("sound-off", seq, AnalysisConfig(), heard))
-    # The ball seen leaving the racket: the same swings, by the ball instead.
-    hit = [t for k, t in enumerate(contacts) if k not in slowest]
-    still = [(80.0, 60.0), (1200.0, 650.0)]
-    cases.append(
-        fixture_case(
-            "ball-confirms", seq, AnalysisConfig(), balls=make_ball_frames(seq, hit, still=still)
-        )
-    )
-    cases.append(
-        fixture_case("ball-partly", seq, AnalysisConfig(), balls=make_ball_frames(seq, hit[::4]))
-    )
-    gaps = [f for k, f in enumerate(make_ball_frames(seq, hit)) if k % 4 != 2]  # a busy phone
-    cases.append(fixture_case("ball-gaps", seq, AnalysisConfig(), balls=gaps))
-    cases.append(
-        fixture_case(
-            "ball-still", seq, AnalysisConfig(), balls=make_ball_frames(seq, [], still=still)
-        )
-    )
-    cases.append(
-        fixture_case(
-            "ball-off", seq, AnalysisConfig(use_ball=False), balls=make_ball_frames(seq, hit)
-        )
-    )
+    # Shots counted from the ball: one at each time it was sent away (here a
+    # little before the swings' contacts), one without a swing near it too.
+    hit = [t - 0.1 for k, t in enumerate(contacts) if k not in slowest]
+    cases.append(fixture_case("ball-hits", seq, AnalysisConfig(), hits=hit))
+    rules = AnalysisConfig(classifier="rules")
+    cases.append(fixture_case("ball-hits-rules", seq, rules, hits=hit[::2]))
+    between = [0.2, hit[0], (hit[1] + hit[2]) / 2]
+    cases.append(fixture_case("ball-hit-without-swing", seq, AnalysisConfig(), hits=between))
+    cases.append(fixture_case("ball-no-hits", seq, AnalysisConfig(), hits=[]))
     bounces = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
     seq = with_world(make_rally(bounces, interval_s=3.0, seed=4)[0], 0)
     contacts = [s.time_s for s in analyze(seq, AnalysisConfig()).shots]
     practice = [sound.Impact(t + 0.05, -20.0 if k % 2 else -33.0) for k, t in enumerate(contacts)]
     cases.append(fixture_case("serve-practice-sound", seq, on, practice))
-    served = make_ball_frames(seq, contacts[1::2])
-    cases.append(fixture_case("serve-practice-ball", seq, AnalysisConfig(), balls=served))
+    cases.append(fixture_case("serve-practice-ball", seq, AnalysisConfig(), hits=contacts[1::2]))
     # The swings before the overheads as a serve's routine (here even though
     # they are as fast: the ratio is raised so the rule is exercised).
     cases.append(fixture_case("serve-routine", seq, AnalysisConfig(serve_routine_ratio=2.0)))
@@ -315,9 +368,6 @@ def _synthetic_cases() -> list[dict]:
     walked[..., 0] += np.linspace(0.0, 1.0, seq.num_frames)[:, None] * seq.width
     walked = PoseSequence(walked, seq.fps, seq.width, seq.height)
     cases.append(fixture_case("off-frame", walked, AnalysisConfig()))
-    seq, _ = make_rally(DEMO_RALLY, seed=2)
-    turned = _turned_balls(seq, hit)
-    cases.append(fixture_case("ball-turned", seq, AnalysisConfig(), balls=turned))
     # A slower swing shortly before an overhead one is a serve's preparation.
     specs = [
         SwingSpec("groundstroke", "forehand", "slice"),
@@ -335,28 +385,6 @@ def _synthetic_cases() -> list[dict]:
             )
         )
     return cases
-
-
-def _turned_balls(seq: PoseSequence, hits: list[float], fps: float = 30.0) -> list[ball.BallFrame]:
-    """The ball coming to the racket and seen once more after each contact in
-    hits, well off its path (a hard hit, blurred and then gone)."""
-    out = []
-    for k in range(int(seq.duration_s * fps)):
-        t = k / fps
-        blobs = []
-        for c in hits:
-            kc = math.floor(c * fps + 1e-9)  # the last ball frame before the hit
-            f = min(round(c * seq.fps), seq.num_frames - 1)
-            kp = seq.keypoints[f]
-            torso = ball._hip_and_torso(kp)[2]
-            wx, wy = kp[LANDMARKS["right_wrist"]]
-            if kc - 9 <= k <= kc:  # coming in from the side at 15 torso lengths a second
-                blobs.append(ball.Blob(wx + 15 * torso * (t - c), wy - torso, 0.12, 1.0))
-            elif k == kc + 1:
-                x = wx + 15 * torso * (kc / fps - c) + 0.5 * torso
-                blobs.append(ball.Blob(x, wy - 3 * torso, 0.14, 1.6))
-        out.append(ball.BallFrame(t, tuple(sorted(blobs, key=lambda b: (b.y, b.x)))))
-    return out
 
 
 def shots_of(cases: list[dict]) -> list[dict]:
@@ -564,117 +592,117 @@ def test_the_tracker_follows_everyone_in_the_scene():
     assert first >= 1.0
 
 
-def _box_json(box: ball.Box | None) -> dict | None:
-    if box is None:
-        return None
-    w, h = box.size
-    return {
-        "x0": box.x0,
-        "y0": box.y0,
-        "width": box.width,
-        "height": box.height,
-        "scale": box.scale,
-        "hipX": box.hip_x,
-        "hipY": box.hip_y,
-        "torso": box.torso,
-        "w": w,
-        "h": h,
-    }
+def _ball_people_cases() -> list[dict]:
+    """People on court and the ball sent away by them: the shots counted from
+    the ball, or from the motion when it is seen too little."""
+    near, _ = make_rally(DEMO_RALLY, seed=2)
+    far = PoseSequence(near.keypoints * 0.5 + (-50.0, 20.0), near.fps, near.width, near.height)
+    a = [s.time_s for s in analyze(near, AnalysisConfig()).shots]
+    b = [s.time_s for s in analyze(far, AnalysisConfig()).shots]
+    frames = make_ball_frames(near, a[::2], still=[(80.0, 60.0), (1200.0, 650.0)])
+    other = make_ball_frames(far, b[1::2], leave_torso_per_s=20.0)
+    both = [ball.BallFrame(f.t, f.blobs + g.blobs) for f, g in zip(frames, other, strict=False)]
+    few = make_ball_frames(near, a[:1])
+    specs = [SwingSpec("groundstroke", "forehand", "topspin"), SwingSpec("overhead")] * 3
+    server, _ = make_rally(specs, interval_s=3.0, seed=4)
+    serves = [s.time_s for s in analyze(server, AnalysisConfig()).shots][1::2]
+    practice = make_ball_frames(
+        server, serves, tossed=[t - 0.8 for t in serves], bounced=[t - 2.5 for t in serves]
+    )
+    gaps = [f for k, f in enumerate(both) if k % 4 != 2]  # a busy phone
+    # Balls of another court passing the near player between the swings: far
+    # away (a few pixels), or most of the hits.
+    between = [(x + y) / 2 for x, y in zip(a, a[1:], strict=False)]
+    passing = make_ball_frames(near, between)
+
+    def plus(frames, area):
+        return [
+            ball.BallFrame(f.t, f.blobs + tuple(replace(q, area=area) for q in g.blobs))
+            for f, g in zip(frames, passing, strict=False)
+        ]
+
+    cfg = AnalysisConfig()
+    return [
+        people_case("two-people-passing", [near, far], cfg, plus(both, 1.0)),
+        people_case("two-people-mostly-passing", [near, far], cfg, plus(few, 40.0)),
+        people_case("two-people", [near, far], cfg, both),
+        people_case("two-people-gaps", [near, far], cfg, gaps),
+        people_case("two-people-few", [near, far], cfg, few),
+        people_case("two-people-off", [near, far], AnalysisConfig(use_ball=False), both),
+        people_case("two-people-no-balls", [near, far], cfg, None),
+        people_case("serve-practice", [server], cfg, practice),
+    ]
 
 
-def _ball_box_cases() -> list[dict]:
-    """Poses here and there in the frame, moved a little or a lot: the ball region."""
-    rng = np.random.default_rng(17)
-    seq, _ = make_rally([SwingSpec("groundstroke", "forehand", "topspin")], seed=1)
-    base = seq.keypoints[0] - seq.keypoints[0][[23, 24]].mean(axis=0)
-    base /= ball._hip_and_torso(seq.keypoints[0])[2]
+def _disc(img: np.ndarray, x: float, y: float, r: float, colour, mix: float = 1.0) -> None:
+    """A disc, its edge smoothed (4 x 4 samples a pixel)."""
+    h, w = img.shape[:2]
+    x0, x1 = max(0, math.floor(x - r - 1)), min(w, math.ceil(x + r + 2))
+    y0, y1 = max(0, math.floor(y - r - 1)), min(h, math.ceil(y + r + 2))
+    if x0 >= x1 or y0 >= y1:
+        return
+    sub = (np.arange(4) + 0.5) / 4
+    ys = np.arange(y0, y1)[:, None, None, None] + sub[None, None, :, None]
+    xs = np.arange(x0, x1)[None, :, None, None] + sub[None, None, None, :]
+    cover = (((xs - x - 0.5) ** 2 + (ys - y - 0.5) ** 2) <= r * r).mean(axis=(2, 3))
+    a = (mix * cover)[..., None]
+    img[y0:y1, x0:x1] = (1 - a) * img[y0:y1, x0:x1] + a * np.array(colour, float)
+
+
+def _pictures(seed: int, w: int, h: int, moving: bool) -> list[np.ndarray]:
+    """Frames of a court (trees and a fence above it, lines on it) filmed by a
+    camera that sways or not: a yellow ball flying, a far white one, a player
+    (too big to be the ball) and specks of noise that come and go."""
+    rng = np.random.default_rng(seed)
+    pad = 12
+    scene = np.empty((h + 2 * pad, w + 2 * pad, 3))
+    top = round(0.35 * (h + 2 * pad))
+    scene[:top] = (45, 70, 40)
+    scene[top:] = (70, 120, 150)
+    scene[round(0.65 * h) : round(0.65 * h) + 2, :] = 235
+    scene[top:, w // 3 : w // 3 + 2] = 235
+    scene += rng.normal(0, 6, scene.shape)
+    frames = []
+    for k in range(12):
+        dx, dy = (round(3 * math.sin(k / 2)), round(2 * math.cos(k / 3))) if moving else (0, 0)
+        img = scene[pad + dy : pad + dy + h, pad + dx : pad + dx + w].copy()
+        _disc(img, 0.2 * w + 7 * k, 0.6 * h - 4 * k + 0.4 * k * k, 3.0, (210, 232, 85))
+        _disc(img, 0.7 * w - 2 * k, 0.2 * h + k, 1.7, (245, 250, 245))
+        px = 0.55 * w + 3 * k
+        img[round(0.45 * h) : round(0.75 * h), round(px) : round(px) + 14] = (230, 225, 220)
+        for _ in range(6):
+            _disc(img, rng.uniform(0, w), rng.uniform(0, h), 1.2, (255, 255, 200), mix=0.8)
+        img += rng.normal(0, 2, img.shape)
+        frames.append(np.clip(np.rint(img), 0, 255).astype(np.uint8))
+    return frames
+
+
+def _picture_cases() -> list[dict]:
+    """Ball candidates of drawn pictures (ball.candidates), and the ball
+    frames a BallFinder makes of them."""
+    import base64
+
     out = []
-    for _ in range(40):
-        w, h = int(rng.choice([640, 1280, 1920])), int(rng.choice([360, 720, 1080]))
-        kp = base * rng.uniform(5, 150) + rng.uniform([0, 0], [w, h])
-        current = ball.ball_box(kp, w, h)
-        moved = kp * rng.uniform(0.75, 1.3) + rng.uniform(-1, 1, 2) * rng.uniform(0, 100)
-        if rng.random() < 0.1:
-            moved[rng.integers(0, 33)] = np.nan
+    for seed, (w, h), moving in ((1, (320, 240), True), (2, (180, 320), False)):
+        frames = _pictures(seed, w, h, moving)
+        finder = ball.BallFinder(w, h)
+        for k, img in enumerate(frames):
+            finder.add(k / 30, img)
+        found = finder.finish()
+        court = finder.court
         out.append(
             {
                 "width": w,
                 "height": h,
-                "points": kp.ravel().tolist(),
-                "moved": moved.ravel().tolist(),
-                "box": _box_json(current),
-                "box_moved": _box_json(ball.ball_box(moved, w, h, current)),
+                "frames": [base64.b64encode(f.tobytes()).decode() for f in frames],
+                "court": court.tolist(),
+                "candidates": [
+                    list(c) for c in ball.candidates(frames[6], frames[3], frames[9], court)
+                ],
+                "found": _frames_json(found),
             }
         )
     return _clean(out)
-
-
-def _blob_cases() -> list[dict]:
-    """Scaled regions around a player with the ball blobs ball.py finds in them."""
-    rng = np.random.default_rng(19)
-    return _clean([_blob_case(torso_px, seed, rng) for torso_px, seed in ((24.0, 1), (70.0, 2))])
-
-
-def _blob_case(torso_px: float, seed: int, rng: np.random.Generator) -> dict:
-    """The region around a player, with a ball, a blurred ball, and yellow
-    things that are not the ball (on the body, too big, too small, too long)."""
-    import base64
-
-    swing = SwingSpec("groundstroke", "forehand", "topspin")
-    seq, _ = make_rally([swing], torso_px=torso_px, seed=seed)
-    kp = seq.keypoints[0].copy()
-    box = ball.ball_box(kp, seq.width, seq.height)
-    w, h = box.size
-    L = ball._hip_and_torso(kp)[2] * box.scale  # torso in region pixels
-
-    def at(joint: str) -> tuple[float, float]:
-        x, y = kp[LANDMARKS[joint]]
-        return (x - box.x0) * box.scale - 0.5, (y - box.y0) * box.scale - 0.5
-
-    lx, ly = at("left_hip")
-    rx, ry = at("right_hip")
-    hx, hy = (lx + rx) / 2, (ly + ry) / 2
-
-    def scene() -> np.ndarray:
-        img = np.empty((h, w, 3), np.int32)
-        img[: h // 2] = (40, 60, 30)  # trees
-        img[h // 2 :] = (60, 90, 150)  # court
-        img[round(hy - 3.5 * L) : round(hy - 2.5 * L), : round(hx - 2 * L)] = (40, 60, 90)
-        return np.clip(img + rng.integers(-12, 13, (h, w, 3)), 0, 255)
-
-    def disc(img, x, y, r, colour=(215, 235, 90), mix=1.0, stretch=1.0):
-        yy, xx = np.ogrid[:h, :w]
-        inside = ((xx - x) / stretch) ** 2 + (yy - y) ** 2 <= r * r
-        img[inside] = (mix * np.array(colour) + (1 - mix) * img[inside]).astype(np.int32)
-
-    before, now, after = scene(), scene(), scene()
-    disc(now, hx + 3 * L, hy - 3 * L, 0.07 * L)  # the ball
-    disc(now, hx - 3 * L, hy - 3 * L, 0.09 * L, mix=0.5)  # blurred, over the fence
-    disc(now, lx, ly, 0.07 * L)  # a logo on the shorts
-    disc(now, hx - 3 * L, hy - 1 * L, 0.6 * L)  # too big
-    disc(now, hx + 3 * L, hy - 1 * L, 0.025 * L)  # too small
-    disc(now, hx - 3 * L, hy + 1.5 * L, 0.06 * L, stretch=7)  # a streak too long
-    disc(now, hx + 3 * L, hy + 1.5 * L, 0.08 * L, stretch=3)  # a streak
-    for img in (before, now, after):
-        disc(img, hx + 3 * L, hy - 4.5 * L, 0.1 * L)  # a yellow sign, always there
-    if seed == 2:
-        kp[LANDMARKS["nose"]] = np.nan  # a missing joint
-    before, now, after = (x.astype(np.uint8) for x in (before, now, after))
-
-    def b64(img: np.ndarray) -> str:
-        return base64.b64encode(img.tobytes()).decode()
-
-    return {
-        "points": kp.ravel().tolist(),
-        "box": _box_json(box),
-        "width": w,
-        "height": h,
-        "now": b64(now),
-        "before": b64(before),
-        "after": b64(after),
-        "blobs": [asdict(b) for b in ball.find_blobs(now, box, kp)],
-        "blobs_moved": [asdict(b) for b in ball.find_blobs(now, box, kp, before, after)],
-    }
 
 
 def _sound_cases() -> list[dict]:
@@ -777,7 +805,8 @@ def test_phone_matches_python(tmp_path):
     cases = _synthetic_cases()
     sounds = _sound_cases()
     files = _sound_files(tmp_path)
-    blobs = _blob_cases()
+    pictures = _picture_cases()
+    ball_people = _ball_people_cases()
     people = _people_cases()
     report = run_parity(
         cases,
@@ -787,8 +816,8 @@ def test_phone_matches_python(tmp_path):
         _scoring_cases(),
         sounds,
         files,
-        _ball_box_cases(),
-        blobs,
+        pictures,
+        ball_people,
         people,
     )
     assert "error" not in report, report.get("error")
@@ -800,8 +829,8 @@ def test_phone_matches_python(tmp_path):
     assert report["sounds"] == len(sounds) and report["soundFailures"] == []
     assert report["files"] == len(files) and report["fileFailures"] == []
     assert [len(f["impacts"] or []) for f in files] in ([], [3, 3, 3, 0])
-    assert report["boxes"] == 40 and report["boxFailures"] == []
-    assert report["blobs"] == len(blobs) and report["blobFailures"] == []
+    assert report["pictures"] == len(pictures) and report["pictureFailures"] == []
+    assert report["ballPeople"] == len(ball_people) and report["ballPeopleFailures"] == []
     assert report["trackers"] == 2 and report["trackerFailures"] == []
     assert report["onCourt"] == 20 and report["onCourtFailures"] == []
     assert report["oneHit"] == 20 and report["oneHitFailures"] == []
@@ -809,18 +838,36 @@ def test_phone_matches_python(tmp_path):
     assert any(len(c["expected"]) < len(c["people"]) for c in people["on_court"])
     dropped = [sum(map(len, c["shots"])) - sum(map(len, c["expected"])) for c in people["one_hit"]]
     assert any(dropped) and not all(dropped)
-    # The regions hold the ball, and the blurred one is found only by how it changed.
-    assert [len(b["blobs"]) for b in blobs] == [3, 3]
-    assert [len(b["blobs_moved"]) for b in blobs] == [4, 4]
-    # The ball cases drop the swings that sent no ball away; too few balls, or
-    # only still ones, are ignored.
-    seen = {c["name"]: c["expected"]["ball"] for c in cases if c["balls"] is not None}
-    for name in ("ball-confirms", "ball-turned", "ball-gaps"):
-        assert seen[name]["used"] and seen[name]["dropped"] == 2, name
-    assert not seen["ball-partly"]["used"] and not seen["ball-still"]["used"]
-    assert seen["ball-still"]["confirmed"] == 0 and seen["ball-off"] is None
-    flags = [s["ball_seen"] for c in cases if c["balls"] for s in c["expected"]["shots"]]
-    assert True in flags and False in flags and None in [s["ball_seen"] for s in shots_of(cases)]
+    # The pictures: the yellow ball and the far white one found in every frame
+    # that has frames to compare with, the yellow one a likely ball.
+    for pic in pictures:
+        w, h = pic["width"], pic["height"]
+        seen = [(k, f["blobs"]) for k, f in enumerate(pic["found"]) if f["blobs"]]
+        assert [k for k, _ in seen] == list(range(3, 9))
+        for k, blobs in seen:
+            yellow = (0.2 * w + 7 * k, 0.6 * h - 4 * k + 0.4 * k * k)
+            white = (0.7 * w - 2 * k, 0.2 * h + k)
+            assert any(math.dist((b["x"], b["y"]), yellow) < 3 and b["score"] > 3 for b in blobs)
+            assert any(math.dist((b["x"], b["y"]), white) < 1 for b in blobs)
+    # The people: their shots counted from the ball, by the motion when it was
+    # seen too little or not looked for.
+    checks = {c["name"]: c["expected"]["people"][0]["ball"] for c in ball_people}
+    assert checks["two-people"]["used"] and checks["two-people-gaps"]["used"]
+    assert not checks["two-people-few"]["used"] and checks["two-people-few"]["hits"] == 1
+    assert checks["two-people-off"] is None and checks["two-people-no-balls"] is None
+    assert checks["two-people-passing"]["used"]
+    assert checks["two-people-passing"]["hits"] == checks["two-people"]["hits"]
+    assert checks["two-people-passing"]["with_swing"] < checks["two-people"]["with_swing"]
+    mostly = checks["two-people-mostly-passing"]
+    assert not mostly["used"] and mostly["with_swing"] < 0.15 and mostly["hits"] > 3
+    two = next(c for c in ball_people if c["name"] == "two-people")
+    assert {h["person"] for h in two["expected"]["hits"]} == {0, 1}
+    serves = next(c for c in ball_people if c["name"] == "serve-practice")
+    assert [s["stroke"] for s in serves["expected"]["people"][0]["shots"]] == ["serve"] * 3
+    flags = [s["ball_seen"] for c in cases for s in c["expected"]["shots"]]
+    assert True in flags and None in flags
+    without = next(c for c in cases if c["name"] == "ball-hit-without-swing")
+    assert len(without["expected"]["shots"]) == 3
     strokes = {c["name"]: [s["stroke"] for s in c["expected"]["shots"]] for c in cases}
     assert strokes["serve-routine"] == ["serve"] * 3
     assert strokes["serve-pause"] == ["serve", "groundstroke", "serve"]

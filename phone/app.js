@@ -3,12 +3,12 @@
 // on the phone; nothing is uploaded.
 
 import {
-  DEFAULT_CONFIG, JOINT_NAMES, SKELETON_EDGES, analyze, labelOptions, oneHitAtATime, resample,
+  DEFAULT_CONFIG, JOINT_NAMES, SKELETON_EDGES, analyzePeople, labelOptions, oneHitAtATime, resample,
 } from './core/analysis.js';
 import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
-import { MIN_BALL_TORSO_PX, PoseEngine, peopleOnCourt, torsoSize } from './core/pose-engine.js';
+import { PoseEngine, peopleOnCourt, torsoSize } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
-import { BallFinder } from './core/ball.js';
+import { BallFinder, paths as ballPaths } from './core/ball.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
@@ -577,9 +577,12 @@ document.addEventListener('visibilitychange', () => {
 
 // -------------------------------------------------------------------- video
 const vid = {
-  players: [], // { p, number, result, found, balls }: player 1 the largest
+  players: [], // { p, number, result, found }: player 1 the largest
   shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false, filter: 0,
-  analysed: null, // { w, h, fps, duration, frames }: what the analysis saw, for the ball marks and the data file
+  // What the analysis saw, for the ball marks and the data file: { w, h, fps,
+  // duration, frames, balls (ball frames or null), hits (who sent the ball
+  // away, or null), tracks (the ball's paths) }.
+  analysed: null,
 };
 
 function showError(id, err) {
@@ -617,28 +620,30 @@ async function analyzeVideoFile(file) {
     const heard = settings.impactSound ? videoImpacts(file).catch((err) => { console.warn(err); return null; })
       : Promise.resolve(null);
     const started = performance.now();
-    const { frames, frameInterval, balls } = await decodePoses(player, engine, settings.ball ? () => ballFinder(player) : null);
+    const ball = settings.ball ? ballReader(player) : null;
+    const { frames, frameInterval } = await decodePoses(player, engine, ball);
     vid.timing = { ...engine.stats, totalMs: performance.now() - started, duration: player.duration };
     const w = player.videoWidth; const h = player.videoHeight;
     // At most ANALYSIS_FPS, as the Python web page does (and as the learned
     // models were trained).
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const impacts = await heard;
-    const players = peopleIn(frames, engine, frameInterval).map((number, k) => {
+    const people = peopleIn(frames, engine, frameInterval).map((number) => {
       const own = frames.map((f) => {
         const q = f.people.find((x) => x.number === number);
         return { t: f.t, pts: q ? q.pts : null, world: q ? q.world : null };
       });
-      const seq = resample(own, fps, w, h, 0, player.duration);
-      const ballFrames = balls.has(number) ? balls.get(number).finish() : null;
-      const result = analyze(seq, analysisConfig(), { impacts, balls: ballFrames });
       const found = frames.length ? own.filter((f) => f.pts).length / frames.length : 0;
-      return { p: k + 1, number, result, found, balls: ballFrames };
+      return { number, seq: resample(own, fps, w, h, 0, player.duration), found };
     });
-    // Only one person hits the ball at a time.
-    const kept = oneHitAtATime(players.map((pl) => pl.result.shots), analysisConfig());
-    players.forEach((pl, k) => { pl.result.shots = kept[k]; });
-    vid.analysed = { w, h, fps, duration: player.duration, frames };
+    // The shots are counted from the ball when it was seen sent away often
+    // enough, else from the motion (only one person hitting at a time).
+    const balls = ball ? ball.finder.finish() : null;
+    const seqs = people.map((q) => q.seq);
+    const { results, hits } = analyzePeople(seqs, analysisConfig(), { impacts, balls });
+    const players = people.map((q, k) => ({ p: k + 1, number: q.number, result: results[k], found: q.found }));
+    vid.analysed = { w, h, fps, duration: player.duration, frames, balls, hits,
+      tracks: balls ? shownPaths(ballPaths(balls, seqs), hits) : [] };
     showVideoResult(file.name, players, frames);
     return { players, frames };
   } catch (err) {
@@ -674,43 +679,57 @@ function seekTo(player, t) {
   });
 }
 
-// Looks for the ball around a player in the frames the pose model gets
-// (ball.js): the region is drawn from the video, scaled down, on a canvas.
-function ballFinder(player) {
+// The ball's paths to show: those someone sent away, and others that look
+// like the ball (most of their spots more likely the ball than not).
+function shownPaths(paths, hits) {
+  const sent = new Set((hits || []).map((x) => x.track[0][0]));
+  const likely = (tr) => {
+    const v = tr.map((q) => q[3]).sort((a, b) => a - b);
+    return v[Math.floor(v.length / 2)] >= 0;
+  };
+  return paths.filter((tr) => sent.has(tr[0][0]) || likely(tr));
+}
+
+// Looks for the ball in the whole picture of the frames the pose model gets
+// (ball.js): each is drawn from the video on a canvas, its long side scaled
+// to at most WORK_PX.
+function ballReader(player) {
+  const finder = new BallFinder(player.videoWidth, player.videoHeight);
+  const [w, h] = finder.size;
   const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  return new BallFinder(player.videoWidth, player.videoHeight, (box) => {
-    if (canvas.width !== box.w || canvas.height !== box.h) { canvas.width = box.w; canvas.height = box.h; }
-    ctx.drawImage(player, box.x0, box.y0, box.width, box.height, 0, 0, box.w, box.h);
-    return ctx.getImageData(0, 0, box.w, box.h);
-  });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  return {
+    finder,
+    add(t) {
+      if (!finder.wants(t)) return;
+      ctx.drawImage(player, 0, 0, w, h);
+      finder.add(t, ctx.getImageData(0, 0, w, h));
+    },
+  };
 }
 
 // Plays the video (slowly enough for the pose model) and finds everyone in
 // the frames it gets, at most ANALYSIS_FPS a second of video, then goes back
 // for those it missed. Seeking is slow on a phone, so the playback rate is set
 // for the pose model to keep up and few frames need it.
-// makeBalls (null, or () => a BallFinder) gives each person a ball finder,
-// which is given the frames in time order: those filled in afterwards are
-// skipped by it.
+// ball (null, or a ballReader) is given the frames in time order: those
+// filled in afterwards are skipped by it.
 // Returns { frames: [{ t, people: [{ number, pts, world, points }] }] in time
-// order, frameInterval: s, balls: Map number -> BallFinder }.
-async function decodePoses(player, engine, makeBalls = null) {
+// order, frameInterval: s }.
+async function decodePoses(player, engine, ball = null) {
   const frames = [];
-  const balls = new Map();
   const w = player.videoWidth; const h = player.videoHeight;
   const duration = player.duration;
   let cost = 0.05; // seconds per frame, averaged
   const detectAt = (t, { withBall = true, search = true } = {}) => {
     const start = performance.now();
     const found = engine.detect(player, w, h, t, { search });
-    if (makeBalls && withBall) {
+    if (ball && withBall) {
       const clock = performance.now();
-      for (const q of found) if (!balls.has(q.number)) balls.set(q.number, makeBalls());
-      for (const [number, finder] of balls) {
-        const q = found.find((x) => x.number === number);
-        finder.add(t, q && torsoSize(q.points) >= MIN_BALL_TORSO_PX ? q.points : null);
-      }
+      ball.add(t);
       engine.stats.ballMs = (engine.stats.ballMs || 0) + performance.now() - clock;
     }
     cost = 0.8 * cost + 0.2 * ((performance.now() - start) / 1000);
@@ -820,7 +839,7 @@ async function decodePoses(player, engine, makeBalls = null) {
   frames.sort((a, b) => a.t - b.t);
   Object.assign(engine.stats, { warmMs: warmed - clock, scanMs: scanned - warmed, playMs: playedAt - scanned,
     gapMs: performance.now() - playedAt, missing: missing.length });
-  return { frames, frameInterval: dt, balls };
+  return { frames, frameInterval: dt };
 }
 
 // What the soundtrack did (pipeline.by_sound), over everyone.
@@ -832,16 +851,14 @@ function soundNote(checks) {
   return `用擊球聲確認了 ${sum('confirmed')} 次揮拍，略過 ${sum('dropped')} 次沒有擊球聲的動作`;
 }
 
-// What the ball did (pipeline.by_ball), over everyone.
-function ballNote(checks) {
-  const all = checks.filter(Boolean);
-  if (!all.length) return '';
-  const sum = (cs, key) => cs.reduce((a, c) => a + c[key], 0);
-  const used = all.filter((c) => c.used);
-  if (!used.length) {
-    return `影片裡看不清楚球被打出去（${sum(all, 'confirmed') + sum(all, 'dropped')} 次揮拍只看到 ${sum(all, 'confirmed')} 次），只用動作判斷`;
+// What the ball did (pipeline.analyze_people's check, the same for everyone).
+function ballNote(check) {
+  if (!check) return '';
+  if (check.used) return `看到球被打出去 ${check.hits} 次，擊球數從球算`;
+  if (check.hits && check.with_swing < analysisConfig().ball_min_with_swing) {
+    return '看到的球大多不是球員打出去的（可能是旁邊球場的球），只用動作判斷';
   }
-  return `看到 ${sum(used, 'confirmed')} 次揮拍把球打出去，略過 ${sum(used, 'dropped')} 次沒打到球的動作`;
+  return `影片裡看不清楚球（只看到球被打出去 ${check.hits} 次，動作找到 ${check.swings} 次揮拍），只用動作判斷`;
 }
 
 const notesOf = (s) => [s.people, s.view, s.ball, s.sound].filter(Boolean).join('；');
@@ -856,7 +873,7 @@ function showVideoResult(name, players, frames) {
     id: `video-${Date.now()}`, kind: 'video', name, date: new Date().toISOString(), players: players.length,
     view: main ? describeView(main.view, main.view_corrected) : '',
     sound: soundNote(players.map((pl) => pl.result.sound)),
-    ball: ballNote(players.map((pl) => pl.result.ball)),
+    ball: ballNote(main && main.ball),
     shots: vid.shots.map(({ shot, ...rest }) => rest),
   };
   const detected = frames.length ? frames.filter((f) => f.people.length).length / frames.length : 0;
@@ -878,6 +895,7 @@ function showVideoResult(name, players, frames) {
   reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.people.length).length,
     players: players.map((pl) => ({ p: pl.p, found: pl.found, shots: pl.result.shots.length })), timing: vid.timing,
     view: vid.session.view, sound: main && main.sound, ball: main && main.ball, shots: vid.session.shots,
+    hits: vid.analysed && vid.analysed.hits && vid.analysed.hits.map((x) => [Math.round(x.t * 100) / 100, x.person + 1]),
     poses: params.has('dump') ? frames.map((f) => [f.t, f.people.map((q) => [q.number, Array.from(q.pts), q.world && Array.from(q.world)])]) : undefined });
 }
 
@@ -952,29 +970,29 @@ function renderVideoShots() {
   }));
 }
 
-// The ball candidates (ball.js) in the analysed frame nearest t that move
-// (none at the same spot a frame or two before or after, as ball.hit counts
-// them): hollow circles. pose: the player's analysed pose, for the torso
-// length; balls: what their ball finder saw.
-function drawBalls(view, t, pose, balls) {
-  if (!balls || !balls.length) return;
-  let k = 0; let hi = balls.length - 1;
-  while (k < hi) { const mid = (k + hi) >> 1; if (balls[mid].t < t) k = mid + 1; else hi = mid; }
-  if (k > 0 && Math.abs(balls[k - 1].t - t) < Math.abs(balls[k].t - t)) k--;
-  if (Math.abs(balls[k].t - t) > 0.05) return;
-  const i = Math.max(0, Math.min(pose.n - 1, Math.round(balls[k].t * pose.fps)));
-  const j = pose.joints;
-  const torso = Math.hypot((j.left_shoulder.x[i] + j.right_shoulder.x[i] - j.left_hip.x[i] - j.right_hip.x[i]) / 2,
-    (j.left_shoulder.y[i] + j.right_shoulder.y[i] - j.left_hip.y[i] - j.right_hip.y[i]) / 2);
-  const still = 0.1 * (Number.isFinite(torso) ? torso : 50);
-  const near = [k - 2, k - 1, k + 1, k + 2].filter((n) => n >= 0 && n < balls.length).flatMap((n) => balls[n].blobs);
+// The ball (ball.js) at t where it was followed: its path over the last half
+// second, in the colour of whoever sent it away (orange otherwise).
+const TRAIL_S = 0.5;
+function drawBalls(view, t) {
+  const a = vid.analysed;
+  if (!a || !a.tracks.length) return;
   const { ctx, s, x0, y0, w } = view;
-  ctx.strokeStyle = '#ff8a00';
-  ctx.lineWidth = Math.max(2, w / 220);
-  for (const b of balls[k].blobs) {
-    if (near.some((o) => Math.hypot(b.x - o.x, b.y - o.y) <= still)) continue;
+  const r = Math.max(7, w / 45);
+  const sent = new Map((a.hits || []).map((hit) => [hit.track[0][0], hit.person + 1]));
+  for (const tr of a.tracks) {
+    if (t < tr[0][0] - 0.02 || t > tr[tr.length - 1][0] + 0.02) continue;
+    const p = sent.get(tr[0][0]);
+    if (p && !shownShot({ p })) continue;
+    const trail = tr.filter((q) => q[0] <= t + 0.02 && q[0] >= t - TRAIL_S);
+    if (!trail.length) continue;
+    ctx.strokeStyle = p ? playerColor(p) : '#ff8a00';
+    ctx.lineWidth = Math.max(2, w / 200);
     ctx.beginPath();
-    ctx.arc(x0 + b.x * s, y0 + b.y * s, Math.max(7, w / 45), 0, 2 * Math.PI);
+    trail.forEach((q, k) => (k ? ctx.lineTo : ctx.moveTo).call(ctx, x0 + q[1] * s, y0 + q[2] * s));
+    ctx.stroke();
+    const [, bx, by] = trail[trail.length - 1];
+    ctx.beginPath();
+    ctx.arc(x0 + bx * s, y0 + by * s, r, 0, 2 * Math.PI);
     ctx.stroke();
   }
 }
@@ -993,8 +1011,8 @@ function drawVideo() {
         const q = pose.joints[JOINT_NAMES[k]];
         return Number.isFinite(q.x[i]) ? [q.x[i], q.y[i]] : null;
       }, color, several ? String(pl.p) : '');
-      if ($('video-ball-marks').checked && shownShot({ p: pl.p })) drawBalls(view, player.currentTime, pose, pl.balls);
     }
+    if ($('video-ball-marks').checked) drawBalls(view, player.currentTime);
     // The shot being played: wrist path and label.
     let active = -1;
     vid.shots.forEach((row, k) => {
@@ -1079,14 +1097,14 @@ $('video-csv').addEventListener('click', () => vid.session && download(`${stem(v
 $('video-json').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.json`, JSON.stringify(vid.session, null, 2), 'application/json'));
 
 // What the analysis saw, without any picture: each player's joints in each
-// analysed frame, the yellow spots near them that might be the ball, the
-// shots (with the user's corrections) and the settings. For finding out why
-// a video goes wrong (scripts/phone_data.py).
+// analysed frame, the spots in the whole picture that might be the ball
+// (x, y, area, the net's score), the shots (with the user's corrections) and
+// the settings. For finding out why a video goes wrong (scripts/phone_data.py).
 function analysisData() {
   const a = vid.analysed;
   const round = (v, k) => (Number.isFinite(v) ? Math.round(v * k) / k : null);
   return {
-    kind: 'tennis-phone-analysis', version: 2, app: APP_VERSION, name: vid.session.name, date: vid.session.date,
+    kind: 'tennis-phone-analysis', version: 3, app: APP_VERSION, name: vid.session.name, date: vid.session.date,
     width: a.w, height: a.h, fps: a.fps, duration: a.duration, joints: JOINT_NAMES,
     settings: { ...settings }, config: analysisConfig(),
     players: vid.players.map((pl) => ({
@@ -1096,10 +1114,11 @@ function analysisData() {
         return [round(f.t, 1e4), q ? Array.from(q.pts, (v) => round(v, 10)) : null,
           q && q.world ? Array.from(q.world, (v) => round(v, 1e4)) : null];
       }),
-      balls: pl.balls && pl.balls.map((f) => [round(f.t, 1e4),
-        f.blobs.map((b) => [round(b.x, 10), round(b.y, 10), round(b.size, 1e3), round(b.aspect, 100)])]),
-      ball: pl.result.ball, sound: pl.result.sound,
+      sound: pl.result.sound,
     })),
+    ball: vid.players.length ? vid.players[0].result.ball : null,
+    balls: a.balls && a.balls.map((f) => [round(f.t, 1e4),
+      f.blobs.map((b) => [round(b.x, 10), round(b.y, 10), round(b.area, 10), round(b.score, 1e3)])]),
     view: vid.session.view, shots: vid.session.shots,
   };
 }

@@ -1,44 +1,62 @@
-// The ball near the player, and whether a swing sent it away: a port of
-// src/tennis_ai/ball.py (see there for how it works). Keep the two in step:
-// tests/test_phone.py runs both on the same regions and ball frames.
+// Where the ball is, and who hit it: a port of src/tennis_ai/ball.py (see
+// there for how it works). Keep the two in step: tests/test_phone.py runs both
+// on the same pictures, ball frames and poses.
 //
-// Poses here are 33 landmarks, x/y interleaved (66 numbers, image pixels).
-// A region is { data: RGBA bytes, width, height }, as getImageData gives.
-// Ball frames are [{ t, blobs: [{ x, y, size, aspect }] }].
+// A picture is { data: RGBA bytes, width, height }, as getImageData gives.
+// Ball frames are [{ t, blobs: [{ x, y, area, score }] }] (frame pixels).
+// People are pose sequences as analysis.js makes them ({ fps, n, width,
+// height, joints: { name: { x, y } } }).
+
+import { NET } from './ball-net.js';
 
 export const ANALYSIS_FPS = 30;
-export const TORSO_PX = 50;
-const REGION = [5.0, 7.0, 4.0];
 
-const YELLOW_MIN = 45;
-const GREEN_MIN = 90;
-const RED_PER_GREEN = [55, 125];
-const MOVED_YELLOW_MIN = 30;
-const MOVED_GREEN_MIN = 25;
+// Candidates (in the picture scaled so its long side is at most WORK_PX).
+export const WORK_PX = 1280;
+const GAP = 3;
+const SHIFT_PX = 8;
+const RISE = 22;
+const MAX_AREA = 1 / 1500;
+const MAX_CANDIDATES = 300;
+const COURT_EVERY = 30;
+const COURT_FROM = 0.4;
+export const MIN_SCORE = -5.0;
 
-const SIZE_RANGE = [0.07, 0.45];
-const MAX_ASPECT = 5.0;
+// Tracks (frame pixels; speeds per 1/30 s).
+const MAX_STEP = 0.06;
+const MIN_STEP_PX = 0.75;
+export const SEED_SCORE = -2.0;
+const MAX_GAP_S = 0.1;
+const MIN_TRACK = 5;
+const SEED_TOL = [1.5, 0.15];
+const GATE = [2.0, 0.35];
+
+// Hits (torso lengths).
+const REACH = 2.5;
+const AWAY = 0.8;
+const LOOK = 8;
+const BACK_S = 0.25;
+const MIN_TRAVEL = 0.8;
+const MIN_TRAVEL_PX = 10.0;
+const SMOOTH = [1.2, 0.15];
+const EDGE = 0.03;
+const SAME_PERSON_S = 0.3;
+export const ONE_AT_A_TIME_S = 0.35;
+const TOSS_S = 1.6;
+const TOSS_SLANT = 0.35;
+const POSE_WITHIN_S = 0.2;
+
 const LIMB_RADIUS = 0.2;
 const HEAD_RADIUS = 0.45;
-const STILL_S = 0.1;
 
-const SEED_SPAN = [0.2, 6.0];
-const SEED_BEND = [0.1, 0.15];
-const SEED_SIZES = 3.0;
-const GATE = [0.3, 0.3];
-const MAX_STEP_S = 2.5 / ANALYSIS_FPS;
-
-const WINDOW_S = [-0.35, 0.45];
-const CONTACT_S = [-0.2, 0.3];
-const REACH = 2.5;
-const AWAY = 0.5;
-const AWAY_FRAMES = 3;
-const LEAVE_SPEED = 12.0;
-const TURN_OFF = 1.2;
-const TURN_JUMP = 3.0;
-const TURN_SIZES = 2.0;
-const TURN_ASPECT = 3.0;
-
+// The landmarks the poses have (pose.LANDMARKS); the rest are not known.
+const LANDMARK_INDEX = {
+  nose: 0, left_shoulder: 11, right_shoulder: 12, left_elbow: 13, right_elbow: 14,
+  left_wrist: 15, right_wrist: 16, left_hip: 23, right_hip: 24, left_knee: 25,
+  right_knee: 26, left_ankle: 27, right_ankle: 28,
+};
+const LEFT_WRIST = 15;
+const RIGHT_WRIST = 16;
 const LIMBS = [
   [11, 13], [13, 15], [12, 14], [14, 16],
   [23, 25], [25, 27], [24, 26], [26, 28],
@@ -53,62 +71,156 @@ function pyRound(x) {
   return Math.round(x);
 }
 
-const num = (v) => (v === null || v === undefined ? NaN : v);
-const point = (kp, i) => [num(kp[2 * i]), num(kp[2 * i + 1])];
-const isFinitePoint = (p) => Number.isFinite(p[0]) && Number.isFinite(p[1]);
+const clip = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
-function hipAndTorso(kp) {
-  const sx = (num(kp[22]) + num(kp[24])) / 2;
-  const sy = (num(kp[23]) + num(kp[25])) / 2;
-  const hx = (num(kp[46]) + num(kp[48])) / 2;
-  const hy = (num(kp[47]) + num(kp[49])) / 2;
-  return [hx, hy, Math.hypot(sx - hx, sy - hy)];
+// --- The net -----------------------------------------------------------------
+
+function layer(name) {
+  const { shape, w, b } = NET[name];
+  return { shape, w: Float64Array.from(w), b: Float64Array.from(b) };
 }
+const LAYERS = ['conv1', 'conv2', 'conv3', 'fc1', 'fc2'].map(layer);
 
-// ball.ball_box: the region to look for the ball in, or null.
-export function ballBox(kp, width, height, current = null) {
-  const [hx, hy, torso] = hipAndTorso(kp);
-  if (!(Number.isFinite(hx) && Number.isFinite(hy) && Number.isFinite(torso)) || torso < 8) return null;
-  if (current
-    && Math.hypot(hx - current.hipX, hy - current.hipY) <= 0.75 * current.torso
-    && torso / current.torso >= 0.8 && torso / current.torso <= 1.25) return current;
-  const [side, up, down] = REGION;
-  const x0 = Math.max(0, Math.floor(hx - side * torso));
-  const x1 = Math.min(width, Math.ceil(hx + side * torso));
-  const y0 = Math.max(0, Math.floor(hy - up * torso));
-  const y1 = Math.min(height, Math.ceil(hy + down * torso));
-  if (x1 - x0 < 8 || y1 - y0 < 8) return null;
-  const box = { x0, y0, width: x1 - x0, height: y1 - y0, scale: Math.min(1, TORSO_PX / torso), hipX: hx, hipY: hy, torso };
-  box.w = Math.max(1, pyRound(box.width * box.scale));
-  box.h = Math.max(1, pyRound(box.height * box.scale));
-  return box;
-}
-
-// ball.ball_pixels: 1 where the scaled region looks like the ball.
-export function ballPixels(cur, prev = null, next = null) {
-  const n = cur.width * cur.height;
-  const mask = new Uint8Array(n);
-  const c = cur.data;
-  const [lo, hi] = RED_PER_GREEN;
-  for (let i = 0; i < n; i++) {
-    const r = c[4 * i]; const g = c[4 * i + 1]; const b = c[4 * i + 2];
-    if (Math.min(r, g) - b >= YELLOW_MIN && g >= GREEN_MIN && 100 * r >= lo * g && 100 * r <= hi * g) {
-      mask[i] = 1;
-      continue;
+// 3 x 3 convolution, no padding, then ReLU: x (c, h, w) -> (o, h - 2, w - 2).
+function conv(x, c, h, w, { shape, w: k, b }) {
+  const o = shape[0];
+  const oh = h - 2; const ow = w - 2;
+  const out = new Float64Array(o * oh * ow);
+  for (let m = 0; m < o; m++) {
+    for (let y = 0; y < oh; y++) {
+      for (let xx = 0; xx < ow; xx++) {
+        let s = b[m];
+        for (let ch = 0; ch < c; ch++) {
+          const kb = (m * c + ch) * 9;
+          const xb = ch * h * w + y * w + xx;
+          s += k[kb] * x[xb] + k[kb + 1] * x[xb + 1] + k[kb + 2] * x[xb + 2]
+            + k[kb + 3] * x[xb + w] + k[kb + 4] * x[xb + w + 1] + k[kb + 5] * x[xb + w + 2]
+            + k[kb + 6] * x[xb + 2 * w] + k[kb + 7] * x[xb + 2 * w + 1] + k[kb + 8] * x[xb + 2 * w + 2];
+        }
+        out[m * oh * ow + y * ow + xx] = s > 0 ? s : 0;
+      }
     }
-    if (!prev || !next) continue;
-    let turned = true;
-    for (const o of [prev.data, next.data]) {
-      const dr = r - o[4 * i]; const dg = g - o[4 * i + 1]; const db = b - o[4 * i + 2];
-      if (Math.min(dr, dg) - Math.max(db, 0) < MOVED_YELLOW_MIN || dg < MOVED_GREEN_MIN) { turned = false; break; }
-    }
-    if (turned) mask[i] = 1;
   }
-  return mask;
+  return out;
 }
 
-// ball.components: 8-connected regions as [pixels, sum x, sum y, left, right, top, bottom].
-export function components(mask, w, h) {
+// ball.scores: the net's log odds that a patch (9 x P x P: current, previous
+// and next frame RGB, minus the court colour, / 64) is centred on the ball.
+export function score(patch) {
+  const [c1, c2, c3, f1, f2] = LAYERS;
+  const size = NET.patch;
+  let x = conv(patch, 9, size, size, c1);
+  let s = size - 2;
+  x = conv(x, c1.shape[0], s, s, c2);
+  s -= 2;
+  const c = c2.shape[0];
+  const half = Math.floor(s / 2);
+  const pooled = new Float64Array(c * half * half);
+  for (let ch = 0; ch < c; ch++) {
+    for (let y = 0; y < half; y++) {
+      for (let xx = 0; xx < half; xx++) {
+        const i = ch * s * s + 2 * y * s + 2 * xx;
+        pooled[ch * half * half + y * half + xx] = Math.max(x[i], x[i + 1], x[i + s], x[i + s + 1]);
+      }
+    }
+  }
+  x = conv(pooled, c, half, half, c3);
+  const hidden = new Float64Array(f1.shape[0]);
+  for (let m = 0; m < f1.shape[0]; m++) {
+    let v = f1.b[m];
+    for (let k = 0; k < f1.shape[1]; k++) v += f1.w[m * f1.shape[1] + k] * x[k];
+    hidden[m] = v > 0 ? v : 0;
+  }
+  let out = f2.b[0];
+  for (let k = 0; k < f2.shape[1]; k++) out += f2.w[k] * hidden[k];
+  return out;
+}
+
+// --- Candidates in a frame ----------------------------------------------------
+
+// ball.court_colour: RGB median of the lower part of a (scaled) frame, every
+// other pixel.
+export function courtColour(img) {
+  const { data, width: w, height: h } = img;
+  const hist = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  let n = 0;
+  for (let y = Math.floor(COURT_FROM * h); y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      const i = 4 * (y * w + x);
+      hist[0][data[i]]++; hist[1][data[i + 1]]++; hist[2][data[i + 2]]++;
+      n++;
+    }
+  }
+  const k = Math.floor((n - 1) / 2);
+  return hist.map((counts) => {
+    let seen = 0;
+    for (let v = 0; v < 256; v++) {
+      seen += counts[v];
+      if (seen > k) return v;
+    }
+    return 0;
+  });
+}
+
+function lowerMedian(values) {
+  const v = [...values].sort((a, b) => a - b);
+  return v[Math.floor((v.length - 1) / 2)];
+}
+
+// ball.best_shift: s that makes a[i] most like b[i + s].
+export function bestShift(a, b, most = SHIFT_PX) {
+  const n = a.length;
+  let best = null;
+  for (let s = -most; s <= most; s++) {
+    const lo = Math.max(0, -s); const hi = Math.min(n, n - s);
+    let e = 0;
+    for (let i = lo; i < hi; i++) e += Math.abs(a[i] - b[i + s]);
+    e /= hi - lo;
+    if (best === null || e < best[0] - 1e-12) best = [e, s];
+  }
+  return best[1];
+}
+
+// A frame made ready for comparing: the brightest of the 3 x 3 around each
+// pixel (per channel), and its grey's column and row means.
+export function prepare(img) {
+  const { data, width: w, height: h } = img;
+  const max3 = (a, b, c) => (a > b ? (a > c ? a : c) : (b > c ? b : c));
+  const rows = new Uint8Array(4 * w * h);
+  const cols = new Float64Array(w);
+  const rowMeans = new Float64Array(h);
+  for (let y = 0; y < h; y++) {
+    const base = 4 * y * w;
+    let sum = 0;
+    for (let x = 0; x < w; x++) {
+      const i = base + 4 * x;
+      const l = x > 0 ? i - 4 : i; const r = x < w - 1 ? i + 4 : i;
+      rows[i] = max3(data[l], data[i], data[r]);
+      rows[i + 1] = max3(data[l + 1], data[i + 1], data[r + 1]);
+      rows[i + 2] = max3(data[l + 2], data[i + 2], data[r + 2]);
+      const g = (data[i] + 2 * data[i + 1] + data[i + 2]) >> 2;
+      sum += g;
+      cols[x] += g;
+    }
+    rowMeans[y] = sum / w;
+  }
+  for (let x = 0; x < w; x++) cols[x] /= h;
+  const dil = new Uint8Array(4 * w * h);
+  for (let y = 0; y < h; y++) {
+    const base = 4 * y * w;
+    const up = y > 0 ? base - 4 * w : base; const down = y < h - 1 ? base + 4 * w : base;
+    for (let k = 0; k < 4 * w; k += 4) {
+      dil[base + k] = max3(rows[up + k], rows[base + k], rows[down + k]);
+      dil[base + k + 1] = max3(rows[up + k + 1], rows[base + k + 1], rows[down + k + 1]);
+      dil[base + k + 2] = max3(rows[up + k + 2], rows[base + k + 2], rows[down + k + 2]);
+    }
+  }
+  return { img, dil, cols, rows: rowMeans };
+}
+
+// ball.components (flood fill) with the brightest rise of each: [pixels,
+// sum x, sum y, peak].
+function regions(mask, lum, w, h) {
   const seen = new Uint8Array(w * h);
   const out = [];
   const stack = [];
@@ -116,13 +228,12 @@ export function components(mask, w, h) {
     if (!mask[start] || seen[start]) continue;
     seen[start] = 1;
     stack.push(start);
-    let n = 0; let sx = 0; let sy = 0;
-    let left = start % w; let right = left; let top = Math.floor(start / w); let bottom = top;
+    let n = 0; let sx = 0; let sy = 0; let peak = -Infinity;
     while (stack.length) {
       const i = stack.pop();
       const x = i % w; const y = (i - x) / w;
       n++; sx += x; sy += y;
-      if (x < left) left = x; if (x > right) right = x; if (y < top) top = y; if (y > bottom) bottom = y;
+      if (lum[i] > peak) peak = lum[i];
       for (let dy = -1; dy <= 1; dy++) {
         const yy = y + dy;
         if (yy < 0 || yy >= h) continue;
@@ -134,233 +245,461 @@ export function components(mask, w, h) {
         }
       }
     }
-    out.push([n, sx, sy, left, right, top, bottom]);
+    out.push([n, sx, sy, peak]);
   }
   return out;
 }
 
-function segmentDistance(px, py, a, b) {
-  const dx = b[0] - a[0]; const dy = b[1] - a[1];
-  const n = dx * dx + dy * dy;
-  const u = n === 0 ? 0 : Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / n));
-  return Math.hypot(px - (a[0] + u * dx), py - (a[1] + u * dy));
-}
-
-function onBody(x, y, kp, torso) {
-  const nose = point(kp, 0);
-  if (isFinitePoint(nose) && Math.hypot(x - nose[0], y - nose[1]) <= HEAD_RADIUS * torso) return true;
-  for (const [i, j] of LIMBS) {
-    const a = point(kp, i); const b = point(kp, j);
-    if (isFinitePoint(a) && isFinitePoint(b) && segmentDistance(x, y, a, b) <= LIMB_RADIUS * torso) return true;
-  }
-  return false;
-}
-
-// ball.find_blobs: ball-like blobs in a frame's scaled region, in frame pixels.
-export function findBlobs(cur, box, kp, prev = null, next = null) {
-  const mask = ballPixels(cur, prev, next);
-  let torso = hipAndTorso(kp)[2];
-  if (!Number.isFinite(torso) || torso <= 0) torso = box.torso;
-  const blobs = [];
-  for (const [n, sx, sy, left, right, top, bottom] of components(mask, cur.width, cur.height)) {
-    const size = 2 * Math.sqrt(n / Math.PI) / (box.scale * torso);
-    const bw = right - left + 1; const bh = bottom - top + 1;
-    const aspect = Math.max(bw, bh) / Math.min(bw, bh);
-    if (!(size >= SIZE_RANGE[0] && size <= SIZE_RANGE[1]) || aspect > MAX_ASPECT) continue;
-    const x = box.x0 + (sx / n + 0.5) / box.scale;
-    const y = box.y0 + (sy / n + 0.5) / box.scale;
-    if (!onBody(x, y, kp, torso)) blobs.push({ x, y, size, aspect });
-  }
-  return blobs.sort((a, b) => a.y - b.y || a.x - b.x);
-}
-
-// ball.BallFinder: fed the analysed video frames in order. The region comes
-// from the previous frame's pose; read(box) returns its pixels scaled to
-// box.w x box.h (getImageData of the video drawn on a canvas).
-export class BallFinder {
-  constructor(width, height, read) {
-    this.width = width; this.height = height; this.read = read;
-    this.frames = [];
-    this.box = null; this.lastKp = null; this.lastT = -Infinity;
-    this.held = [];
-  }
-
-  // A frame at t seconds and the player's pose in it (null: not found).
-  add(t, kp) {
-    if (t - this.lastT < 0.9 / ANALYSIS_FPS) return;
-    this.lastT = t;
-    const last = this.lastKp;
-    if (!kp) kp = new Float64Array(66).fill(NaN);
-    let ok = 0;
-    for (let i = 0; i < 33; i++) if (Number.isFinite(kp[2 * i]) && Number.isFinite(kp[2 * i + 1])) ok++;
-    if (ok >= 4) this.lastKp = kp;
-    this.box = last ? ballBox(last, this.width, this.height, this.box) : null;
-    if (!this.box) { this.finish(); return; }
-    const item = { t, box: this.box, kp, region: this.read(this.box) };
-    if (this.held.length) this.flush(item);
-    this.held = [...this.held.slice(-1), item];
-  }
-
-  finish() {
-    if (this.held.length) { this.flush(null); this.held = []; }
-    return this.frames;
-  }
-
-  flush(after) {
-    const { t, box, kp, region } = this.held[this.held.length - 1];
-    const before = this.held.length > 1 ? this.held[this.held.length - 2] : null;
-    const prev = before && before.box === box ? before.region : null;
-    const next = after && after.box === box ? after.region : null;
-    this.frames.push({ t, blobs: findBlobs(region, box, kp, prev, next) });
-  }
-}
-
-// --- Was a ball hit? (ball.hit) -------------------------------------------
-
-function body(seq, t) {
-  const f = Math.min(Math.max(pyRound(t * seq.fps), 0), seq.n - 1);
-  const j = seq.joints;
-  const sx = (j.left_shoulder.x[f] + j.right_shoulder.x[f]) / 2;
-  const sy = (j.left_shoulder.y[f] + j.right_shoulder.y[f]) / 2;
-  const hx = (j.left_hip.x[f] + j.right_hip.x[f]) / 2;
-  const hy = (j.left_hip.y[f] + j.right_hip.y[f]) / 2;
-  const knees = [j.left_knee.y[f], j.right_knee.y[f]].filter(Number.isFinite);
-  return {
-    wrists: [[j.left_wrist.x[f], j.left_wrist.y[f]], [j.right_wrist.x[f], j.right_wrist.y[f]]],
-    torso: Math.hypot(sx - hx, sy - hy),
-    kneeY: knees.length ? knees.reduce((a, b) => a + b, 0) / knees.length : NaN,
-  };
-}
-
-function windowAround(frames, seq, contact) {
-  const w = { t: [], blobs: [], wrists: [], torso: [], kneeY: [] };
-  for (const fr of frames) {
-    if (contact + WINDOW_S[0] <= fr.t && fr.t <= contact + WINDOW_S[1]) {
-      const b = body(seq, fr.t);
-      w.t.push(fr.t); w.blobs.push(fr.blobs); w.wrists.push(b.wrists); w.torso.push(b.torso); w.kneeY.push(b.kneeY);
+// ball.candidates on prepared frames: [{ x, y, n, score }] in scaled pixels.
+export function candidatesOf(cur, prev, next, court) {
+  const { data: c, width: w, height: h } = cur.img;
+  const shifts = [prev, next].map((o) => [bestShift(cur.cols, o.cols), bestShift(cur.rows, o.rows)]);
+  const [[dx0, dy0], [dx1, dy1]] = shifts;
+  const d0 = prev.dil; const d1 = next.dil;
+  const lum = new Int32Array(w * h);
+  const mask = new Uint8Array(w * h);
+  const xs0 = new Int32Array(w); const xs1 = new Int32Array(w);
+  for (let x = 0; x < w; x++) { xs0[x] = 4 * clip(x + dx0, 0, w - 1); xs1[x] = 4 * clip(x + dx1, 0, w - 1); }
+  for (let y = 0; y < h; y++) {
+    const r0 = 4 * clip(y + dy0, 0, h - 1) * w; const r1 = 4 * clip(y + dy1, 0, h - 1) * w;
+    for (let x = 0; x < w; x++) {
+      const i = 4 * (y * w + x);
+      const a = r0 + xs0[x]; const b = r1 + xs1[x];
+      const R = c[i] - (d0[a] > d1[b] ? d0[a] : d1[b]);
+      const G = c[i + 1] - (d0[a + 1] > d1[b + 1] ? d0[a + 1] : d1[b + 1]);
+      const B = c[i + 2] - (d0[a + 2] > d1[b + 2] ? d0[a + 2] : d1[b + 2]);
+      const l = (R + 2 * G + B) >> 2; // floor, also below zero
+      lum[y * w + x] = l;
+      if (l >= RISE) mask[y * w + x] = 1;
     }
   }
-  return w;
-}
-
-function moving(w) {
-  return w.blobs.map((blobs, k) => {
-    const torso = Number.isFinite(w.torso[k]) ? w.torso[k] : 50.0;
-    const near = [];
-    for (const j of [k - 2, k - 1, k + 1, k + 2]) if (j >= 0 && j < w.blobs.length) near.push(...w.blobs[j]);
-    const still = STILL_S * torso;
-    return blobs.filter((b) => near.every((o) => Math.hypot(b.x - o.x, b.y - o.y) > still));
+  const found = [];
+  for (const [n, sx, sy, peak] of regions(mask, lum, w, h)) {
+    if (n > MAX_AREA * w * h) continue;
+    found.push({ peak, y: sy / n, x: sx / n, n });
+  }
+  found.sort((p, q) => q.peak - p.peak || p.y - q.y || p.x - q.x || p.n - q.n);
+  const kept = found.slice(0, MAX_CANDIDATES);
+  const size = NET.patch; const r = Math.floor(size / 2); const scale = NET.scale;
+  const frames = [[cur.img.data, 0, 0], [prev.img.data, dx0, dy0], [next.img.data, dx1, dy1]];
+  const patch = new Float64Array(9 * size * size);
+  return kept.map(({ x, y, n }) => {
+    const cx = Math.floor(x + 0.5); const cy = Math.floor(y + 0.5);
+    frames.forEach(([src, dx, dy], k) => {
+      for (let i = 0; i < size; i++) {
+        const yy = clip(clip(cy - r + i, 0, h - 1) + dy, 0, h - 1);
+        for (let j = 0; j < size; j++) {
+          const xx = clip(clip(cx - r + j, 0, w - 1) + dx, 0, w - 1);
+          const p = 4 * (yy * w + xx);
+          for (let ch = 0; ch < 3; ch++) {
+            patch[(3 * k + ch) * size * size + i * size + j] = (src[p + ch] - court[ch]) / scale;
+          }
+        }
+      }
+    });
+    return { x, y, n, score: score(patch) };
   });
 }
 
-function seed(blobs, times, k, a, torso) {
-  const u = (times[k + 1] - times[k]) / (times[k + 2] - times[k]);
-  const frames = ((times[k + 2] - times[k]) * ANALYSIS_FPS) / 2;
-  for (const [ic, c] of blobs[k + 2].entries()) {
-    const span = Math.hypot(c.x - a.x, c.y - a.y) / torso;
-    if (!(span / frames >= SEED_SPAN[0] && span / frames <= SEED_SPAN[1])) continue;
-    const mx = a.x + u * (c.x - a.x); const my = a.y + u * (c.y - a.y);
-    for (const [ib, b] of blobs[k + 1].entries()) {
-      if (Math.hypot(b.x - mx, b.y - my) / torso > SEED_BEND[0] + SEED_BEND[1] * span) continue;
-      const sizes = [a.size, b.size, c.size].sort((p, q) => p - q);
-      if (sizes[2] > SEED_SIZES * sizes[0]) continue;
-      return [[ib, b], [ic, c]];
-    }
-  }
-  return null;
+// ball.candidates: of a (scaled) frame given the frames GAP before and after it.
+export function candidates(cur, prev, next, court) {
+  return candidatesOf(prepare(cur), prepare(prev), prepare(next), court);
 }
 
-function extend(track, blobs, times, direction, torso, used) {
-  for (;;) {
-    const keys = [...track.keys()].sort((p, q) => p - q);
-    const [k1, k2] = direction === 1 ? [keys[keys.length - 2], keys[keys.length - 1]] : [keys[1], keys[0]];
-    const p1 = track.get(k1)[1]; const p2 = track.get(k2)[1];
-    const nk = k2 + direction;
-    if (nk < 0 || nk >= blobs.length || Math.abs(times[nk] - times[k2]) > MAX_STEP_S) return;
-    const f = (times[nk] - times[k2]) / (times[k2] - times[k1]);
-    const px = p2.x + f * (p2.x - p1.x); const py = p2.y + f * (p2.y - p1.y);
-    const gate = GATE[0] * torso + GATE[1] * f * Math.hypot(p2.x - p1.x, p2.y - p1.y);
-    let best = null;
-    for (const [iq, q] of blobs[nk].entries()) {
-      if (used.has(`${nk},${iq}`)) continue;
-      const d = Math.hypot(q.x - px, q.y - py);
-      if (d <= gate && (best === null || d < best[0])) best = [d, iq, q];
-    }
-    if (best === null) return;
-    track.set(nk, [best[1], best[2]]);
+// ball.BallFinder: ball candidates in about ANALYSIS_FPS frames a second of
+// the whole picture, given one video frame at a time, scaled to size
+// ([width, height]: the video's, long side at most WORK_PX).
+export class BallFinder {
+  constructor(width, height) {
+    this.width = width; this.height = height;
+    this.scale = Math.min(1, WORK_PX / Math.max(width, height));
+    this.size = this.scale < 1 ? [pyRound(width * this.scale), pyRound(height * this.scale)] : [width, height];
+    this.frames = [];
+    this.held = [];
+    this.courts = [];
+    this.count = 0;
+    this.lastT = -Infinity;
+  }
+
+  // The court's colour (RGB): the median of the samples so far.
+  get court() {
+    return [0, 1, 2].map((c) => lowerMedian(this.courts.map((s) => s[c])));
+  }
+
+  // A frame at t seconds (img: the frame scaled to this.size), or nothing
+  // when it is too close to the last one.
+  wants(t) {
+    return t - this.lastT >= 0.9 / ANALYSIS_FPS;
+  }
+
+  add(t, img) {
+    if (!this.wants(t)) return;
+    this.lastT = t;
+    if (this.count % COURT_EVERY === 0) this.courts.push(courtColour(img));
+    this.count++;
+    this.held = [...this.held.slice(-2 * GAP), { t, ...prepare(img) }];
+    if (this.held.length === 2 * GAP + 1) this.look(GAP);
+    else if (this.held.length <= GAP) this.frames.push({ t, blobs: [] });
+  }
+
+  // The frames so far; those in the last GAP frames have nothing after them.
+  finish() {
+    const done = new Set(this.frames.map((f) => f.t));
+    for (const { t } of this.held.slice(-GAP)) if (!done.has(t)) this.frames.push({ t, blobs: [] });
+    this.held = [];
+    return this.frames;
+  }
+
+  look(k) {
+    const cur = this.held[k];
+    const s = this.scale;
+    const found = candidatesOf(cur, this.held[k - GAP], this.held[k + GAP], this.court);
+    const blobs = found.filter((f) => f.score >= MIN_SCORE)
+      .map(({ x, y, n, score: v }) => ({ x: x / s, y: y / s, area: n / (s * s), score: v }));
+    this.frames.push({ t: cur.t, blobs });
   }
 }
 
-function tracks(blobs, torsos, times) {
+// --- The people -----------------------------------------------------------------
+
+// A frame's 33 landmarks (x/y interleaved; those not known NaN).
+function keypoints(seq, f) {
+  const kp = new Float64Array(66).fill(NaN);
+  for (const [name, i] of Object.entries(LANDMARK_INDEX)) {
+    const j = seq.joints[name];
+    if (!j) continue;
+    kp[2 * i] = j.x[f] ?? NaN;
+    kp[2 * i + 1] = j.y[f] ?? NaN;
+  }
+  return kp;
+}
+
+const finitePoint = (kp, i) => Number.isFinite(kp[2 * i]) && Number.isFinite(kp[2 * i + 1]);
+
+function torsoOf(kp) {
+  const sx = (kp[22] + kp[24]) / 2; const sy = (kp[23] + kp[25]) / 2;
+  const hx = (kp[46] + kp[48]) / 2; const hy = (kp[47] + kp[49]) / 2;
+  return Math.hypot(sx - hx, sy - hy);
+}
+
+// ball._Poses: everyone's pose at a time, the nearest frame within
+// POSE_WITHIN_S with a torso and a wrist (null if there is none).
+class Poses {
+  constructor(people) {
+    this.people = people;
+    this.cache = new Map();
+  }
+
+  at(p, t) {
+    const seq = this.people[p];
+    const f0 = pyRound(t * seq.fps);
+    const key = `${p},${f0}`;
+    if (!this.cache.has(key)) this.cache.set(key, Poses.find(seq, f0));
+    return this.cache.get(key);
+  }
+
+  static find(seq, f0) {
+    const most = Math.trunc(POSE_WITHIN_S * seq.fps);
+    for (let d = 0; d <= most; d++) {
+      for (const f of d ? [f0 - d, f0 + d] : [f0]) {
+        if (f < 0 || f >= seq.n) continue;
+        const kp = keypoints(seq, f);
+        const torso = torsoOf(kp);
+        if (Number.isFinite(torso) && torso > 0 && (finitePoint(kp, LEFT_WRIST) || finitePoint(kp, RIGHT_WRIST))) {
+          return [kp, torso];
+        }
+      }
+    }
+    return null;
+  }
+
+  // Torso lengths from (x, y) to person p's nearer wrist, and whether above the knees.
+  hand(p, t, x, y) {
+    const a = this.at(p, t);
+    if (a === null) return null;
+    const [kp, torso] = a;
+    const ds = [LEFT_WRIST, RIGHT_WRIST].filter((w) => finitePoint(kp, w))
+      .map((w) => Math.hypot(x - kp[2 * w], y - kp[2 * w + 1]));
+    if (!ds.length) return null;
+    const knees = [kp[51], kp[53]].filter(Number.isFinite);
+    const knee = knees.length ? knees.reduce((u, v) => u + v, 0) / knees.length : Infinity;
+    return [Math.min(...ds) / torso, y <= knee];
+  }
+
+  onBody(t, x, y) {
+    for (let p = 0; p < this.people.length; p++) {
+      const a = this.at(p, t);
+      if (a !== null && onBody(x, y, a[0], a[1])) return true;
+    }
+    return false;
+  }
+}
+
+function segmentDistance(px, py, ax, ay, bx, by) {
+  const dx = bx - ax; const dy = by - ay;
+  const n = dx * dx + dy * dy;
+  const u = n === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / n));
+  return Math.hypot(px - (ax + u * dx), py - (ay + u * dy));
+}
+
+function onBody(x, y, kp, torso) {
+  if (finitePoint(kp, 0) && Math.hypot(x - kp[0], y - kp[1]) <= HEAD_RADIUS * torso) return true;
+  for (const [i, j] of LIMBS) {
+    if (finitePoint(kp, i) && finitePoint(kp, j)
+      && segmentDistance(x, y, kp[2 * i], kp[2 * i + 1], kp[2 * j], kp[2 * j + 1]) <= LIMB_RADIUS * torso) return true;
+  }
+  return false;
+}
+
+// --- Tracks -----------------------------------------------------------------------
+
+class Grid {
+  constructor(blobs, cell) {
+    this.cell = cell;
+    this.blobs = blobs;
+    this.cells = new Map();
+    blobs.forEach((b, k) => {
+      const key = `${Math.floor(b.x / cell)},${Math.floor(b.y / cell)}`;
+      if (!this.cells.has(key)) this.cells.set(key, []);
+      this.cells.get(key).push(k);
+    });
+  }
+
+  near(x, y, r) {
+    const c = this.cell;
+    const out = [];
+    for (let gx = Math.floor((x - r) / c); gx <= Math.floor((x + r) / c); gx++) {
+      for (let gy = Math.floor((y - r) / c); gy <= Math.floor((y + r) / c); gy++) {
+        for (const k of this.cells.get(`${gx},${gy}`) || []) {
+          const b = this.blobs[k];
+          if ((b.x - x) * (b.x - x) + (b.y - y) * (b.y - y) <= r * r) out.push(k);
+        }
+      }
+    }
+    return out;
+  }
+}
+
+// ball.tracks: the ball's paths ([[t, x, y, score, area]]) in frames [{ t, blobs }].
+export function tracks(frames, width, height) {
+  const step = MAX_STEP * Math.max(width, height);
+  const times = frames.map((f) => f.t);
+  const blobs = frames.map((f) => f.blobs);
+  const grids = blobs.map((b) => new Grid(b, Math.max(8.0, step / 2)));
+  const used = blobs.map(() => new Set());
   const out = [];
-  const used = new Set();
-  for (let k = 0; k < blobs.length - 2; k++) {
-    const torso = torsos[k + 1];
-    if (!Number.isFinite(torso)) continue;
-    if (times[k + 1] - times[k] > MAX_STEP_S || times[k + 2] - times[k + 1] > MAX_STEP_S) continue;
-    for (const [ia, a] of blobs[k].entries()) {
-      if (used.has(`${k},${ia}`)) continue;
-      const s = seed(blobs, times, k, a, torso);
-      if (!s) continue;
-      const track = new Map([[k, [ia, a]], [k + 1, s[0]], [k + 2, s[1]]]);
-      for (const direction of [1, -1]) extend(track, blobs, times, direction, torso, used);
-      for (const [kk, [ii]] of track) used.add(`${kk},${ii}`);
-      out.push([...track.keys()].sort((p, q) => p - q).map((kk) => [kk, track.get(kk)[1]]));
+  for (let i = 1; i < blobs.length - 1; i++) {
+    if (!blobs[i].length) continue;
+    const d1 = times[i] - times[i - 1]; const d2 = times[i + 1] - times[i];
+    if (d1 <= 0 || d2 <= 0 || d1 > MAX_GAP_S || d2 > MAX_GAP_S) continue;
+    const order = blobs[i].map((_, k) => k).sort((p, q) => blobs[i][q].score - blobs[i][p].score);
+    for (const k1 of order) {
+      const b1 = blobs[i][k1];
+      if (used[i].has(k1) || b1.score < SEED_SCORE) continue;
+      let best = null;
+      for (const k0 of grids[i - 1].near(b1.x, b1.y, step * d1 * ANALYSIS_FPS)) {
+        if (used[i - 1].has(k0)) continue;
+        const b0 = blobs[i - 1][k0];
+        const vx = (b1.x - b0.x) / d1; const vy = (b1.y - b0.y) / d1;
+        if (Math.hypot(vx, vy) / ANALYSIS_FPS < MIN_STEP_PX) continue;
+        const px = b1.x + vx * d2; const py = b1.y + vy * d2;
+        const tol = SEED_TOL[0] + SEED_TOL[1] * Math.hypot(px - b0.x, py - b0.y);
+        for (const k2 of grids[i + 1].near(px, py, tol)) {
+          if (used[i + 1].has(k2)) continue;
+          const b2 = blobs[i + 1][k2];
+          const err = Math.hypot(b2.x - px, b2.y - py) / 2 - 0.5 * (b0.score + b2.score);
+          if (best === null || err < best[0]) best = [err, k0, k2];
+        }
+      }
+      if (best === null) continue;
+      const path = new Map([[i - 1, best[1]], [i, k1], [i + 1, best[2]]]);
+      for (const direction of [1, -1]) extend(path, direction, times, blobs, grids, used);
+      if (path.size >= MIN_TRACK) {
+        for (const [j, k] of path) used[j].add(k);
+        out.push([...path.keys()].sort((p, q) => p - q).map((j) => {
+          const b = blobs[j][path.get(j)];
+          return [times[j], b.x, b.y, b.score, b.area];
+        }));
+      }
     }
   }
   return out;
 }
 
-function handDistance(w, k, b) {
-  const torso = w.torso[k];
-  const ds = w.wrists[k].filter(isFinitePoint).map((p) => Math.hypot(b.x - p[0], b.y - p[1]));
-  if (!ds.length || !Number.isFinite(torso) || torso <= 0) return null;
-  return Math.min(...ds) / torso;
-}
-
-function atRacket(w, k, b) {
-  if (Number.isFinite(w.kneeY[k]) && b.y > w.kneeY[k]) return null;
-  const d = handDistance(w, k, b);
-  return d !== null && d <= REACH ? d : null;
-}
-
-// ball.hit: whether the ball is seen leaving the racket around contact (s).
-// seq is the cleaned pose as filmed (analysis.js sequences).
-export function ballHit(frames, seq, contact) {
-  const w = windowAround(frames, seq, contact);
-  const blobs = moving(w);
-  const [lo, hi] = CONTACT_S;
-  for (const track of tracks(blobs, w.torso, w.t)) {
-    const [k0, a] = track[0];
-    const [k1, b] = track[Math.min(2, track.length - 1)];
-    if (lo <= w.t[k0] - contact && w.t[k0] - contact <= hi) {
-      const d0 = atRacket(w, k0, a);
-      const [kf, f] = track[Math.min(AWAY_FRAMES, track.length - 1)];
-      const d1 = handDistance(w, kf, f);
-      if (d0 !== null && d1 !== null && d1 - d0 > AWAY) {
-        const speed = Math.hypot(b.x - a.x, b.y - a.y) / w.torso[k0] / (w.t[k1] - w.t[k0]);
-        if (speed >= LEAVE_SPEED) return true;
-      }
+function extend(path, direction, times, blobs, grids, used) {
+  const keys = [...path.keys()].sort((p, q) => p - q);
+  let [last, prev] = direction === 1 ? [keys[keys.length - 1], keys[keys.length - 2]] : [keys[0], keys[1]];
+  let j = last;
+  while (j + direction >= 0 && j + direction < blobs.length
+    && Math.abs(times[j + direction] - times[last]) <= MAX_GAP_S + 1e-9) {
+    j += direction;
+    const pl = blobs[last][path.get(last)]; const pp = blobs[prev][path.get(prev)];
+    const vx = (pl.x - pp.x) / (times[last] - times[prev]);
+    const vy = (pl.y - pp.y) / (times[last] - times[prev]);
+    const dt = times[j] - times[last];
+    const px = pl.x + vx * dt; const py = pl.y + vy * dt;
+    const r = GATE[0] + GATE[1] * Math.hypot(vx, vy) * Math.abs(dt);
+    let best = null;
+    for (const q of grids[j].near(px, py, r)) {
+      if (used[j].has(q)) continue;
+      const b = blobs[j][q];
+      const d = Math.hypot(b.x - px, b.y - py) - 0.5 * b.score;
+      if (best === null || d < best[0]) best = [d, q];
     }
-    const [ke, e] = track[track.length - 1];
-    const [kp, p] = track[track.length - 2];
-    if (!(lo <= w.t[ke] - contact && w.t[ke] - contact <= hi) || atRacket(w, ke, e) === null) continue;
-    const torso = w.torso[ke];
-    const vx = (e.x - p.x) / (w.t[ke] - w.t[kp]); const vy = (e.y - p.y) / (w.t[ke] - w.t[kp]);
-    for (const gap of [1, 2]) {
-      const kn = ke + gap;
-      if (kn >= blobs.length) break;
-      const dt = w.t[kn] - w.t[ke];
-      const px = e.x + vx * dt; const py = e.y + vy * dt;
-      for (const q of blobs[kn]) {
-        const off = Math.hypot(q.x - px, q.y - py) / torso;
-        const jump = Math.hypot(q.x - e.x, q.y - e.y) / torso;
-        const sizes = Math.max(q.size, e.size) / Math.min(q.size, e.size);
-        const speed = jump / dt;
-        if (off >= TURN_OFF && jump <= TURN_JUMP * dt * ANALYSIS_FPS && sizes <= TURN_SIZES && q.aspect <= TURN_ASPECT
-          && speed >= LEAVE_SPEED) return true;
-      }
+    if (best === null) continue;
+    path.set(j, best[1]);
+    prev = last; last = j;
+  }
+}
+
+// a x = b for 3 x 3 a (partial pivoting).
+function solve3(a, b) {
+  const m = a.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < 3; c++) {
+    let p = c;
+    for (let r = c + 1; r < 3; r++) if (Math.abs(m[r][c]) > Math.abs(m[p][c])) p = r;
+    [m[c], m[p]] = [m[p], m[c]];
+    for (let r = c + 1; r < 3; r++) {
+      const f = m[r][c] / m[c][c];
+      for (let k = c; k < 4; k++) m[r][k] -= f * m[c][k];
     }
   }
-  return false;
+  const x = [0, 0, 0];
+  for (let r = 2; r >= 0; r--) {
+    let s = m[r][3];
+    for (let k = r + 1; k < 3; k++) s -= m[r][k] * x[k];
+    x[r] = s / m[r][r];
+  }
+  return x;
+}
+
+// ball._smooth: whether the points lie on a parabola in time (each of x and y).
+function smooth(head) {
+  const t = head.map((p) => p[0] - head[0][0]);
+  const rows = t.map((v) => [1, v, v * v]);
+  const ata = [0, 1, 2].map((i) => [0, 1, 2].map((j) => rows.reduce((s, r) => s + r[i] * r[j], 0)));
+  let res = 0;
+  for (const k of [1, 2]) {
+    const v = head.map((p) => p[k]);
+    const atb = [0, 1, 2].map((i) => rows.reduce((s, r, n) => s + r[i] * v[n], 0));
+    const c = solve3(ata, atb);
+    rows.forEach((r, n) => { const e = v[n] - (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]); res += e * e; });
+  }
+  let step = 0;
+  for (let n = 1; n < head.length; n++) step += Math.hypot(head[n][1] - head[n - 1][1], head[n][2] - head[n - 1][2]);
+  step /= head.length - 1;
+  return Math.sqrt(res / head.length) <= SMOOTH[0] + SMOOTH[1] * step;
+}
+
+// --- Hits ---------------------------------------------------------------------------
+
+// ball.hits: who sent the ball away, and when, over everyone on court (people,
+// pose sequences as filmed), in time order: [{ t, person, reach, track:
+// [[t, x, y]], size }] (size: the ball's pixels over the torso length squared).
+export function hits(frames, people) {
+  if (!people.length || !frames.length) return [];
+  const poses = new Poses(people);
+  let events = [];
+  for (const tr of paths(frames, people, poses)) {
+    const e = leaving(tr, poses);
+    if (e !== null) events.push(e);
+  }
+  events.sort((a, b) => a.t - b.t || a.person - b.person);
+  events = notTosses(notDown(onePerPerson(events)));
+  const kept = [];
+  for (const e of [...events].sort((a, b) => a.reach - b.reach)) {
+    if (!kept.some((k) => Math.abs(e.t - k.t) <= ONE_AT_A_TIME_S)) kept.push(e);
+  }
+  kept.sort((a, b) => a.t - b.t || a.person - b.person);
+  return kept.map((e) => ({
+    t: e.t, person: e.person, reach: e.reach, track: e.track.map((p) => [p[0], p[1], p[2]]), size: e.size,
+  }));
+}
+
+// The tracks hits looks at: of the candidates not on anyone's body, those
+// away from the picture's edges ([[t, x, y, score, area]]).
+export function paths(frames, people, poses = new Poses(people)) {
+  if (!people.length) return [];
+  const { width, height } = people[0];
+  const seen = frames.map((f) => ({ t: f.t, blobs: f.blobs.filter((b) => !poses.onBody(f.t, b.x, b.y)) }));
+  return tracks(seen, width, height).filter((tr) => inside(tr, width, height));
+}
+
+function inside(track, width, height) {
+  const mx = EDGE * width; const my = EDGE * height;
+  const ok = (p) => mx <= p[1] && p[1] <= width - mx && my <= p[2] && p[2] <= height - my;
+  return ok(track[0]) && track.filter(ok).length >= 0.8 * track.length;
+}
+
+function leaving(track, poses) {
+  const [t0, x0, y0] = track[0];
+  const travel = Math.max(...track.map((p) => Math.hypot(p[1] - x0, p[2] - y0)));
+  const head = track.slice(0, 8);
+  if (track.length < MIN_TRACK || travel < MIN_TRAVEL_PX || !smooth(head)) return null;
+  const [t1, x1, y1] = head[Math.min(3, head.length - 1)];
+  const vx = (x1 - x0) / (t1 - t0); const vy = (y1 - y0) / (t1 - t0);
+  let best = null;
+  for (let p = 0; p < poses.people.length; p++) {
+    let back = null;
+    for (let k = 0; k <= Math.floor(BACK_S * ANALYSIS_FPS + 1e-9); k++) {
+      const s = k / ANALYSIS_FPS;
+      const h = poses.hand(p, t0 - s, x0 - vx * s, y0 - vy * s);
+      if (h !== null && h[1] && (back === null || h[0] < back[0] || (h[0] === back[0] && t0 - s < back[1]))) {
+        back = [h[0], t0 - s];
+      }
+    }
+    if (back === null) continue;
+    const [d0, tc] = back;
+    const a = poses.at(p, tc);
+    if (d0 > REACH || a === null || travel < MIN_TRAVEL * a[1]) continue;
+    let away = 0;
+    for (const [t, x, y] of track.slice(1, LOOK + 1)) {
+      const h = poses.hand(p, t, x, y);
+      if (h !== null) away = Math.max(away, h[0] - d0);
+    }
+    if (away < AWAY) continue;
+    if (best === null || d0 < best.reach) {
+      best = { t: tc, person: p, reach: d0, track, size: median(head.map((q) => q[4])) / (a[1] * a[1]) };
+    }
+  }
+  if (best !== null) {
+    const start = poses.hand(best.person, t0, x0, y0);
+    if (start === null || !start[1]) return null; // the ball starts below the knees: off the ground
+  }
+  return best;
+}
+
+function median(values) {
+  const v = [...values].sort((a, b) => a - b);
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+
+function onePerPerson(events) {
+  const out = [];
+  for (const e of events) {
+    if (!out.some((f) => f.person === e.person && Math.abs(e.t - f.t) <= SAME_PERSON_S)) out.push(e);
+  }
+  return out;
+}
+
+function upright(e, up) {
+  const tr = e.track;
+  const k = Math.min(3, tr.length - 1);
+  const dx = tr[k][1] - tr[0][1]; const dy = tr[k][2] - tr[0][2];
+  return (up ? dy < 0 : dy > 0) && Math.abs(dx) <= TOSS_SLANT * Math.abs(dy);
+}
+
+// Without the toss of a serve: the ball sent straight up, then sent away by
+// the same person within TOSS_S.
+function notTosses(events) {
+  return events.filter((e, i) => {
+    const after = events.slice(i + 1).filter((f) => f.t - e.t > 0 && f.t - e.t <= TOSS_S);
+    return !(after.length && after[0].person === e.person && upright(e, true));
+  });
+}
+
+// Without the ball sent straight down: bounced before a serve, dropped.
+function notDown(events) {
+  return events.filter((e) => !upright(e, false));
 }

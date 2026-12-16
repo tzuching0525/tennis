@@ -88,8 +88,6 @@ export function searchTiles(width, height, share = SCAN_SHARES[0]) {
 // share of the time the most seen one was, are left out (video.py).
 export const MIN_PERSON_S = 1.0;
 export const MIN_PRESENCE = 0.25;
-// The ball is not looked for around someone smaller (video.py).
-export const MIN_BALL_TORSO_PX = 30.0;
 
 // video._people_on_court: people [{ number, frames, sizes (torso lengths) }],
 // dt: seconds a frame. Returns the numbers of those on court, the most seen

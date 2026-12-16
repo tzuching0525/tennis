@@ -1,67 +1,85 @@
-"""The ball near the player, and whether a swing sent it away.
+"""Where the ball is, and who hit it.
 
-A swing is a hit when the ball is seen leaving the racket: three detections in
-consecutive frames, evenly spaced on a line, moving away from the hands; or a
-ball coming to the racket whose path turns there (after a hard hit the ball is
-often seen only once more, a blurred streak, before it is gone).
+The whole picture is searched, for everyone on court at once. Each analysed
+frame (about 30 a second) is compared with the frames GAP before and after it
+(about 0.1 s each way), lined up first in case the camera moved: pixels that
+became clearly brighter than everything around them there, both times, make a
+candidate. Whether a candidate is the ball is decided by what it looks like: a
+small neural net (ball_net.json) looks at a 15 x 15 patch of the three frames,
+in colours relative to the court's (the median colour of the lower part of the
+picture). The ball's colour is not fixed: optic yellow up close, nearly white
+far away (overexposed, its colour lost to video compression), so the net was
+trained on balls of all those looks painted into real court videos.
 
-The ball is a small optic-yellow blob near the player. In each analysed frame
-(about 30 a second) the region around the player is scaled so that a torso is
-TORSO_PX pixels tall. Ball pixels are yellow, or turn yellower than the same
-pixel in the frames before and after (a fast, blurred ball over any
-background). Blobs that stay put (yellow things in the background, balls on
-the ground), on the body (a yellow shirt, neon shoes) or of the wrong size are
-not the ball.
+Candidates in consecutive frames moving at a steady speed make a track. A
+track that starts at someone's hand (followed back to where it came from), then
+goes away from it, is a hit by that person: the hits are counted from the ball,
+and each is given to the person who sent it away. A toss is not a hit (the ball
+sent straight up, then the same person sends it away), nor is the ball sent
+straight down (bounced before a serve, dropped), and only one person can hit
+the ball at a time.
 
 Everything here is done the same way by the phone app (phone/core/ball.js).
 """
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
 
 import numpy as np
 
 from .pose import NUM_LANDMARKS, PoseSequence
 
 ANALYSIS_FPS = 30.0  # frames looked at per second of video (at most)
-TORSO_PX = 50.0  # the region is scaled so a torso is this many pixels (never enlarged)
-REGION = (5.0, 7.0, 4.0)  # torso lengths from the hips: to each side, up, down
 
-# Colours (0..255 RGB of the scaled region).
-YELLOW_MIN = 45  # min(red, green) - blue of a ball pixel
-GREEN_MIN = 90
-RED_PER_GREEN = (55, 125)  # red is 55..125% of green
-MOVED_YELLOW_MIN = 30  # a pixel that turned this much yellower than before and after
-MOVED_GREEN_MIN = 25  # ... and greener by this much
+# Candidates (in the picture scaled so its long side is at most WORK_PX).
+WORK_PX = 1280
+GAP = 3  # analysed frames before and after a frame that it is compared with
+SHIFT_PX = 8  # the camera may move this much between compared frames
+RISE = 22  # luma (R + 2G + B) / 4 above the brightest of the 3 x 3 around, both ways
+MAX_AREA = 1 / 1500  # share of the picture: larger changes are people moving
+MAX_CANDIDATES = 300  # per frame, those that brightened most (trees in the wind ...)
+COURT_EVERY = 30  # analysed frames between samples of the court's colour
+COURT_FROM = 0.4  # the court: the picture below this share of its height
+MIN_SCORE = -5.0  # the net's output (log odds) for a candidate to be kept
 
-SIZE_RANGE = (0.07, 0.45)  # blob diameter in torso lengths
-MAX_ASPECT = 5.0  # longest side / shortest side of a blob's box (a blurred streak is long)
+# Tracks (frame pixels; speeds per 1/30 s).
+MAX_STEP = 0.06  # the ball moves at most this share of the picture's long side
+MIN_STEP_PX = 0.75  # a track starts only from candidates that move
+SEED_SCORE = -2.0  # ... and from a likely ball (any candidate may continue it)
+MAX_GAP_S = 0.1  # frames farther apart are not joined
+MIN_TRACK = 5  # candidates
+SEED_TOL = (1.5, 0.15)  # px, + share of the step: the third where the first two point
+GATE = (2.0, 0.35)  # px, + share of the predicted move: where the track goes on
+
+# Hits (torso lengths).
+REACH = 2.5  # from a wrist, where the ball left: the racket's reach
+AWAY = 0.8  # the ball gets this much farther from the hand ...
+LOOK = 8  # ... within this many candidates of the track
+BACK_S = 0.25  # the track is followed back this far to where it left the hand
+MIN_TRAVEL = 0.8  # torso lengths the ball travels (and at least MIN_TRAVEL_PX)
+MIN_TRAVEL_PX = 10.0
+SMOOTH = (1.2, 0.15)  # px + share of the step: the start of a track on a parabola
+EDGE = 0.03  # share of the picture along its edges where tracks are not trusted
+SAME_PERSON_S = 0.3  # one hit per person within this
+ONE_AT_A_TIME_S = 0.35  # one hit for everyone within this: the ball nearest a hand
+TOSS_S = 1.6  # the ball sent up, then sent away by the same person this soon: a toss
+TOSS_SLANT = 0.35  # sideways / upwards, at most, of a toss (and downwards, of a bounce)
+POSE_WITHIN_S = 0.2  # a missing pose is taken from the nearest frame this close
+
 LIMB_RADIUS = 0.2  # torso lengths around the arms, legs and torso: the body, not the ball
 HEAD_RADIUS = 0.45
-STILL_S = 0.1  # torso lengths: a blob with one this near in the frames around is not moving
 
-# Tracks: three blobs in consecutive analysed frames make a seed, extended
-# both ways. Positions are predicted by time: on the phone a frame is now and
-# then skipped.
-SEED_SPAN = (0.2, 6.0)  # torso lengths from the first to the third, two frames apart
-SEED_BEND = (0.1, 0.15)  # the middle one within a + b * span of where it should be
-SEED_SIZES = 3.0  # largest / smallest blob
-GATE = (0.3, 0.3)  # the next blob within a torso lengths + b * the last step of the prediction
-MAX_STEP_S = 2.5 / ANALYSIS_FPS  # frames farther apart are not joined (one may be missing)
-
-# A hit, around a swing's contact time.
-WINDOW_S = (-0.35, 0.45)  # ball frames looked at
-CONTACT_S = (-0.2, 0.3)  # where the ball leaves (or turns) the pose contact may be early
-REACH = 2.5  # torso lengths from a wrist: the racket's reach
-AWAY = 0.5  # torso lengths the ball gets farther from the hands ...
-AWAY_FRAMES = 3  # ... in this many frames (on a serve the hand follows the ball a while)
-LEAVE_SPEED = 12.0  # torso lengths per second
-TURN_OFF = 1.2  # torso lengths from where the ball was going
-TURN_JUMP = 3.0  # torso lengths per frame (1 / ANALYSIS_FPS), at most
-TURN_SIZES = 2.0
-TURN_ASPECT = 3.0
+NET_PATH = Path(__file__).with_name("ball_net.json")
+PHONE_NET = Path(__file__).resolve().parents[2] / "phone" / "core" / "ball-net.js"
+PHONE_HEADER = (
+    "// Generated from src/tennis_ai/ball_net.json by `python -m tennis_ai.ball`;"
+    " do not edit.\nexport const NET = "
+)
 
 _LEFT_WRIST, _RIGHT_WRIST = 15, 16
 _LIMBS = [
@@ -74,30 +92,13 @@ _LIMBS = [
 
 
 @dataclass(frozen=True)
-class Box:
-    """The region looked at: frame pixels x0, y0, width, height, scaled by scale."""
-
-    x0: int
-    y0: int
-    width: int
-    height: int
-    scale: float
-    hip_x: float  # where the player was when the box was made
-    hip_y: float
-    torso: float
-
-    @property
-    def size(self) -> tuple[int, int]:
-        """Width and height of the scaled region."""
-        return max(1, round(self.width * self.scale)), max(1, round(self.height * self.scale))
-
-
-@dataclass(frozen=True)
 class Blob:
+    """A ball candidate."""
+
     x: float  # centre, frame pixels
     y: float
-    size: float  # diameter of a disc of the same area, torso lengths
-    aspect: float  # longest side / shortest side of its box
+    area: float  # frame pixels
+    score: float  # the net's log odds that it is the ball
 
 
 @dataclass(frozen=True)
@@ -106,77 +107,122 @@ class BallFrame:
     blobs: tuple[Blob, ...]
 
 
-def _hip_and_torso(kp: np.ndarray) -> tuple[float, float, float]:
-    sx = (kp[11][0] + kp[12][0]) / 2
-    sy = (kp[11][1] + kp[12][1]) / 2
-    hx = (kp[23][0] + kp[24][0]) / 2
-    hy = (kp[23][1] + kp[24][1]) / 2
-    return float(hx), float(hy), float(math.hypot(sx - hx, sy - hy))
+@dataclass(frozen=True)
+class Hit:
+    """The ball sent away by a person."""
+
+    t: float  # seconds: when it left the hand (the track followed back)
+    person: int  # index into the people looked at
+    reach: float  # torso lengths from the nearer wrist then
+    track: tuple[tuple[float, float, float], ...]  # the ball after: (t, x, y)
+    # The ball's size: the median pixels of its first candidates over the
+    # person's torso length squared. A ball far behind them is much smaller.
+    size: float = 0.0
 
 
-def ball_box(kp: np.ndarray, width: int, height: int, current: Box | None = None) -> Box | None:
-    """The region to look for the ball in, around the player's pose kp (33, 2).
-
-    The current box is kept while the player stays near where it was made and
-    about the same size, so that consecutive frames can be compared.
-    """
-    hx, hy, torso = _hip_and_torso(kp)
-    if not (math.isfinite(hx) and math.isfinite(hy) and math.isfinite(torso)) or torso < 8:
-        return None
-    if (
-        current is not None
-        and math.hypot(hx - current.hip_x, hy - current.hip_y) <= 0.75 * current.torso
-        and 0.8 <= torso / current.torso <= 1.25
-    ):
-        return current
-    side, up, down = REGION
-    x0 = max(0, math.floor(hx - side * torso))
-    x1 = min(width, math.ceil(hx + side * torso))
-    y0 = max(0, math.floor(hy - up * torso))
-    y1 = min(height, math.ceil(hy + down * torso))
-    if x1 - x0 < 8 or y1 - y0 < 8:
-        return None
-    return Box(x0, y0, x1 - x0, y1 - y0, min(1.0, TORSO_PX / torso), hx, hy, torso)
+# --- The net ------------------------------------------------------------------
 
 
-def ball_pixels(
-    cur: np.ndarray, prev: np.ndarray | None = None, nxt: np.ndarray | None = None
-) -> np.ndarray:
-    """(h, w) bool: pixels of the scaled region (h, w, 3 RGB) that look like the ball."""
-    c = cur.astype(np.int32)
-    r, g, b = c[..., 0], c[..., 1], c[..., 2]
-    lo, hi = RED_PER_GREEN
-    out = (
-        (np.minimum(r, g) - b >= YELLOW_MIN)
-        & (g >= GREEN_MIN)
-        & (100 * r >= lo * g)
-        & (100 * r <= hi * g)
+@cache
+def net() -> dict:
+    return json.loads(NET_PATH.read_text(encoding="utf-8"))
+
+
+def phone_net() -> str:
+    """The net as the phone app's module (phone/core/ball-net.js)."""
+    return PHONE_HEADER + json.dumps(net(), separators=(",", ":")) + ";\n"
+
+
+@cache
+def _layers() -> list[tuple[np.ndarray, np.ndarray]]:
+    m = net()
+    return [
+        (np.array(m[k]["w"], np.float64).reshape(m[k]["shape"]), np.array(m[k]["b"], np.float64))
+        for k in ("conv1", "conv2", "conv3", "fc1", "fc2")
+    ]
+
+
+def _conv(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """3 x 3 convolution, no padding, then ReLU: (n, c, h, w) -> (n, o, h - 2, w - 2)."""
+    v = np.lib.stride_tricks.sliding_window_view(x, (3, 3), axis=(2, 3))
+    return np.maximum(
+        np.einsum("nchwij,ocij->nohw", v, w, optimize=True) + b[None, :, None, None], 0
     )
-    if prev is None or nxt is None:
-        return out
-    turned = np.ones_like(out)
-    for other in (prev, nxt):
-        d = c - other.astype(np.int32)
-        turned &= np.minimum(d[..., 0], d[..., 1]) - np.maximum(d[..., 2], 0) >= MOVED_YELLOW_MIN
-        turned &= d[..., 1] >= MOVED_GREEN_MIN
-    return out | turned
 
 
-def _segment_distance(px: float, py: float, a: np.ndarray, b: np.ndarray) -> float:
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    n = dx * dx + dy * dy
-    u = 0.0 if n == 0 else max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / n))
-    return math.hypot(px - (a[0] + u * dx), py - (a[1] + u * dy))
+def scores(patches: np.ndarray) -> np.ndarray:
+    """The net's log odds that each patch (n, 9, 15, 15: current, previous and
+    next frame RGB, minus the court colour, / 64) is centred on the ball."""
+    if not len(patches):
+        return np.zeros(0)
+    (w1, b1), (w2, b2), (w3, b3), (w4, b4), (w5, b5) = _layers()
+    x = _conv(patches.astype(np.float64), w1, b1)
+    x = _conv(x, w2, b2)
+    n, c, h, w = x.shape
+    x = x[:, :, : h // 2 * 2, : w // 2 * 2].reshape(n, c, h // 2, 2, w // 2, 2).max(axis=(3, 5))
+    x = _conv(x, w3, b3).reshape(n, -1)
+    x = np.maximum(x @ w4.T + b4, 0)
+    return (x @ w5.T + b5)[:, 0]
 
 
-def _on_body(x: float, y: float, kp: np.ndarray, torso: float) -> bool:
-    if np.isfinite(kp[0]).all() and math.hypot(x - kp[0][0], y - kp[0][1]) <= HEAD_RADIUS * torso:
-        return True
-    for i, j in _LIMBS:
-        if np.isfinite(kp[i]).all() and np.isfinite(kp[j]).all():
-            if _segment_distance(x, y, kp[i], kp[j]) <= LIMB_RADIUS * torso:
-                return True
-    return False
+# --- Candidates in a frame -------------------------------------------------------
+
+
+def luma(rgb: np.ndarray) -> np.ndarray:
+    """(R + 2G + B) // 4 of (..., 3) integers."""
+    v = rgb.astype(np.int32)
+    return (v[..., 0] + 2 * v[..., 1] + v[..., 2]) // 4
+
+
+def court_colour(img: np.ndarray) -> np.ndarray:
+    """RGB median of the lower part of a (scaled) frame (h, w, 3), every other pixel."""
+    h = img.shape[0]
+    part = img[math.floor(COURT_FROM * h) :: 2, ::2].reshape(-1, 3)
+    return np.array([_lower_median(part[:, c]) for c in range(3)], np.float64)
+
+
+def _lower_median(v: np.ndarray) -> float:
+    k = (len(v) - 1) // 2
+    return float(np.partition(v, k)[k])
+
+
+def best_shift(a: np.ndarray, b: np.ndarray, most: int = SHIFT_PX) -> int:
+    """s that makes a[i] most like b[i + s] (mean absolute difference over the overlap)."""
+    n = len(a)
+    best = None
+    for s in range(-most, most + 1):
+        lo, hi = max(0, -s), min(n, n - s)
+        e = float(np.abs(a[lo:hi] - b[lo + s : hi + s]).mean())
+        if best is None or e < best[0] - 1e-12:
+            best = (e, s)
+    assert best is not None
+    return best[1]
+
+
+def camera_shift(cur: np.ndarray, other: np.ndarray) -> tuple[int, int]:
+    """How far other (h, w) grey moved from cur: compare their column and row means."""
+    a, b = cur.astype(np.float64), other.astype(np.float64)
+    return best_shift(a.mean(axis=0), b.mean(axis=0)), best_shift(a.mean(axis=1), b.mean(axis=1))
+
+
+def grey(img: np.ndarray) -> np.ndarray:
+    return luma(img)
+
+
+def moved(img: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    """img[y + dy, x + dx] (edges repeated)."""
+    h, w = img.shape[:2]
+    ys = np.clip(np.arange(h) + dy, 0, h - 1)
+    xs = np.clip(np.arange(w) + dx, 0, w - 1)
+    return img[ys][:, xs]
+
+
+def dilate(img: np.ndarray) -> np.ndarray:
+    """The brightest of the 3 x 3 around each pixel, per channel (inside the picture)."""
+    p = np.pad(img, ((1, 1), (1, 1), (0, 0)))
+    h, w = img.shape[:2]
+    rows = np.maximum(np.maximum(p[:, :-2], p[:, 1:-1]), p[:, 2:])
+    return np.maximum(np.maximum(rows[:-2], rows[1:-1]), rows[2:])[:h, :w]
 
 
 Component = tuple[int, float, float, int, int, int, int]  # pixels, sum of x, of y, box
@@ -238,289 +284,467 @@ def components(mask: np.ndarray, fast: bool = True) -> list[Component]:
     return out
 
 
-def find_blobs(
-    cur: np.ndarray,
-    box: Box,
-    kp: np.ndarray,
-    prev: np.ndarray | None = None,
-    nxt: np.ndarray | None = None,
-) -> list[Blob]:
-    """Ball-like blobs in a frame's scaled region (h, w, 3 RGB), in frame pixels.
+def patch(imgs: list[np.ndarray], x: float, y: float) -> np.ndarray:
+    """(9, P, P): the frames' RGB around (x, y) (edges repeated)."""
+    size = net()["patch"]
+    r = size // 2
+    h, w = imgs[0].shape[:2]
+    cx, cy = math.floor(x + 0.5), math.floor(y + 0.5)
+    ys = np.clip(np.arange(cy - r, cy + r + 1), 0, h - 1)
+    xs = np.clip(np.arange(cx - r, cx + r + 1), 0, w - 1)
+    return np.concatenate([im[ys][:, xs].transpose(2, 0, 1) for im in imgs], 0)
 
-    prev and nxt are the same region in the analysed frames before and after
-    (None where the region moved): with them, a fast blurred ball is found too.
-    kp is the player's pose (33, 2) in this frame.
+
+def candidates(
+    cur: np.ndarray,
+    prev: np.ndarray,
+    nxt: np.ndarray,
+    court: np.ndarray,
+    dilated: tuple[np.ndarray, np.ndarray] | None = None,
+) -> list[tuple[float, float, int, float]]:
+    """Ball candidates of a (scaled) frame (h, w, 3 RGB) given the frames GAP
+    before and after it: (x, y, pixels, score), scaled pixels.
+
+    dilated: dilate(prev), dilate(nxt), if already made.
     """
-    mask = ball_pixels(cur, prev, nxt)
-    _, _, torso = _hip_and_torso(kp)
-    if not math.isfinite(torso) or torso <= 0:
-        torso = box.torso
-    blobs = []
+    g = grey(cur)
+    c = cur.astype(np.int32)
+    rise = None
+    raw = []
+    for k, other in enumerate((prev, nxt)):
+        dx, dy = camera_shift(g, grey(other))
+        raw.append(moved(other, dx, dy))
+        d = moved(dilated[k] if dilated is not None else dilate(other), dx, dy)
+        r = c - d.astype(np.int32)
+        rise = r if rise is None else np.minimum(rise, r)
+    assert rise is not None
+    lum = luma(rise)
+    mask = lum >= RISE
+    h, w = mask.shape
+    found = []
     for n, sx, sy, left, right, top, bottom in components(mask):
-        size = 2 * math.sqrt(n / math.pi) / (box.scale * torso)
-        bw, bh = right - left + 1, bottom - top + 1
-        aspect = max(bw, bh) / min(bw, bh)
-        if not (SIZE_RANGE[0] <= size <= SIZE_RANGE[1]) or aspect > MAX_ASPECT:
+        if n > MAX_AREA * w * h:
             continue
-        x = box.x0 + (sx / n + 0.5) / box.scale
-        y = box.y0 + (sy / n + 0.5) / box.scale
-        if not _on_body(x, y, kp, torso):
-            blobs.append(Blob(x, y, size, aspect))
-    blobs.sort(key=lambda b: (b.y, b.x))
-    return blobs
+        box = lum[top : bottom + 1, left : right + 1][mask[top : bottom + 1, left : right + 1]]
+        found.append((-int(box.max()), sy / n, sx / n, n))
+    found.sort()
+    found = found[:MAX_CANDIDATES]
+    if not found:
+        return []
+    imgs = [cur, raw[0], raw[1]]
+    p = np.stack([patch(imgs, x, y) for _, y, x, _ in found]).astype(np.float64)
+    p = (p - np.tile(court, 3)[None, :, None, None]) / net()["scale"]
+    s = scores(p)
+    return [(x, y, n, float(v)) for (_, y, x, n), v in zip(found, s, strict=True)]
 
 
 class BallFinder:
-    """Ball blobs in about ANALYSIS_FPS frames a second, fed one video frame at a time.
-
-    The region around the player comes from the pose in the previous analysed
-    frame (as on the phone, where it is cut before the pose model has run).
-    Uses OpenCV to scale the regions.
-    """
+    """Ball candidates in about ANALYSIS_FPS frames a second of the whole
+    picture, fed one video frame at a time (RGB). Uses OpenCV to scale them."""
 
     def __init__(self, width: int, height: int) -> None:
         self.width, self.height = width, height
+        self.scale = min(1.0, WORK_PX / max(width, height))
         self.frames: list[BallFrame] = []
-        self._box: Box | None = None
-        self._last_kp: np.ndarray | None = None
+        self._held: list[tuple[float, np.ndarray, np.ndarray]] = []  # t, frame, dilated
+        self._courts: list[np.ndarray] = []
+        self._count = 0
         self._last_t = -math.inf
-        self._held: list[tuple[float, Box, np.ndarray, np.ndarray]] = []  # t, box, pose, region
 
-    def add(self, t: float, rgb: np.ndarray, kp: np.ndarray) -> None:
-        """A video frame at t seconds (h, w, 3 RGB) and the player's pose in it (33, 2)."""
-        import cv2
+    @property
+    def court(self) -> np.ndarray:
+        """The court's colour (RGB): the median of the samples so far."""
+        return np.array([_lower_median(np.array(v)) for v in zip(*self._courts, strict=True)])
 
+    def add(self, t: float, rgb: np.ndarray) -> None:
         if t - self._last_t < 0.9 / ANALYSIS_FPS:
             return
         self._last_t = t
-        last = self._last_kp
-        if np.isfinite(kp).all(axis=1).sum() >= 4:
-            self._last_kp = kp
-        box = ball_box(last, self.width, self.height, self._box) if last is not None else None
-        self._box = box
-        if box is None:
-            self.finish()
-            return
-        cut = rgb[box.y0 : box.y0 + box.height, box.x0 : box.x0 + box.width]
-        region = cv2.resize(cut, box.size, interpolation=cv2.INTER_AREA) if box.scale < 1 else cut
-        item = (t, box, kp, region)
-        if self._held:
-            self._flush(item)
-        self._held = [*self._held[-1:], item]
+        img = rgb
+        if self.scale < 1:
+            import cv2
+
+            size = (round(self.width * self.scale), round(self.height * self.scale))
+            img = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+        if self._count % COURT_EVERY == 0:
+            self._courts.append(court_colour(img))
+        self._count += 1
+        self._held = [*self._held[-2 * GAP :], (t, img, dilate(img))]
+        if len(self._held) == 2 * GAP + 1:
+            self._look(GAP)
+        elif len(self._held) <= GAP:
+            self.frames.append(BallFrame(t, ()))  # nothing before it to compare with
 
     def finish(self) -> list[BallFrame]:
-        if self._held:
-            self._flush(None)
-            self._held = []
+        """The frames so far; those in the last GAP frames have nothing after them."""
+        done = {f.t for f in self.frames}
+        for t, _, _ in self._held[-GAP:]:
+            if t not in done:
+                self.frames.append(BallFrame(t, ()))
+        self._held = []
         return self.frames
 
-    def _flush(self, after: tuple | None) -> None:
-        t, box, kp, region = self._held[-1]
-        before = self._held[-2] if len(self._held) > 1 else None
-        prev = before[3] if before is not None and before[1] is box else None
-        nxt = after[3] if after is not None and after[1] is box else None
-        self.frames.append(BallFrame(t, tuple(find_blobs(region, box, kp, prev, nxt))))
-
-
-# --- Was a ball hit? --------------------------------------------------------
-
-
-@dataclass
-class _Frames:
-    """The ball frames around one swing, with the player's body in each."""
-
-    t: list[float]
-    blobs: list[list[Blob]]
-    wrists: list[tuple[np.ndarray, np.ndarray]]
-    torso: list[float]
-    knee_y: list[float]
-
-
-def _body(seq: PoseSequence, t: float) -> tuple[tuple[np.ndarray, np.ndarray], float, float]:
-    f = min(max(round(t * seq.fps), 0), seq.num_frames - 1)
-    kp = seq.keypoints[f]
-    _, _, torso = _hip_and_torso(kp)
-    knees = [y for y in (kp[25][1], kp[26][1]) if math.isfinite(y)]
-    knee_y = sum(knees) / len(knees) if knees else math.nan
-    return (kp[_LEFT_WRIST], kp[_RIGHT_WRIST]), torso, knee_y
-
-
-def _window(frames: list[BallFrame], seq: PoseSequence, contact_s: float) -> _Frames:
-    lo, hi = WINDOW_S
-    w = _Frames([], [], [], [], [])
-    for fr in frames:
-        if contact_s + lo <= fr.t <= contact_s + hi:
-            wrists, torso, knee_y = _body(seq, fr.t)
-            w.t.append(fr.t)
-            w.blobs.append(list(fr.blobs))
-            w.wrists.append(wrists)
-            w.torso.append(torso)
-            w.knee_y.append(knee_y)
-    return w
-
-
-def _moving(w: _Frames) -> list[list[Blob]]:
-    """Blobs with no blob at the same spot one or two frames before or after."""
-    out = []
-    for k, blobs in enumerate(w.blobs):
-        torso = w.torso[k] if math.isfinite(w.torso[k]) else 50.0
-        near = [
-            o for j in (k - 2, k - 1, k + 1, k + 2) if 0 <= j < len(w.blobs) for o in w.blobs[j]
-        ]
-        out.append(
-            [
-                b
-                for b in blobs
-                if all(math.hypot(b.x - o.x, b.y - o.y) > STILL_S * torso for o in near)
-            ]
+    def _look(self, k: int) -> None:
+        t, cur, _ = self._held[k]
+        (_, prev, dp), (_, nxt, dn) = self._held[k - GAP], self._held[k + GAP]
+        s = self.scale
+        found = candidates(cur, prev, nxt, self.court, (dp, dn))
+        blobs = tuple(
+            Blob(x / s, y / s, n / (s * s), score) for x, y, n, score in found if score >= MIN_SCORE
         )
-    return out
+        self.frames.append(BallFrame(t, blobs))
 
 
-def _tracks(
-    blobs: list[list[Blob]], torsos: list[float], times: list[float]
-) -> list[list[tuple[int, Blob]]]:
-    """Ball paths: seeds of three blobs in a row moving evenly, extended both ways."""
-    tracks: list[list[tuple[int, Blob]]] = []
-    used: set[tuple[int, int]] = set()
-    for k in range(len(blobs) - 2):
-        torso = torsos[k + 1]
-        if not math.isfinite(torso):
-            continue
-        if times[k + 1] - times[k] > MAX_STEP_S or times[k + 2] - times[k + 1] > MAX_STEP_S:
-            continue
-        for ia, a in enumerate(blobs[k]):
-            if (k, ia) in used:
-                continue
-            seed = _seed(blobs, times, k, a, torso)
-            if seed is None:
-                continue
-            track = {k: (ia, a), k + 1: seed[0], k + 2: seed[1]}
-            for direction in (1, -1):
-                _extend(track, blobs, times, direction, torso, used)
-            for kk, (ii, _) in track.items():
-                used.add((kk, ii))
-            tracks.append([(kk, track[kk][1]) for kk in sorted(track)])
-    return tracks
+# --- The people -----------------------------------------------------------------
 
 
-def _seed(blobs, times, k, a, torso):
-    # Blobs already on a path may start another: a stray seed can take a
-    # ball's later blobs, and the ball's own path must still be found.
-    lo, hi = SEED_SPAN
-    u = (times[k + 1] - times[k]) / (times[k + 2] - times[k])  # where the middle one is due
-    frames = (times[k + 2] - times[k]) * ANALYSIS_FPS / 2  # 1 when no frame is missing
-    for ic, c in enumerate(blobs[k + 2]):
-        span = math.hypot(c.x - a.x, c.y - a.y) / torso
-        if not lo <= span / frames <= hi:
-            continue
-        mx, my = a.x + u * (c.x - a.x), a.y + u * (c.y - a.y)
-        for ib, b in enumerate(blobs[k + 1]):
-            if math.hypot(b.x - mx, b.y - my) / torso > SEED_BEND[0] + SEED_BEND[1] * span:
-                continue
-            sizes = sorted((a.size, b.size, c.size))
-            if sizes[2] > SEED_SIZES * sizes[0]:
-                continue
-            return (ib, b), (ic, c)
-    return None
+def _hip_and_torso(kp: np.ndarray) -> tuple[float, float, float]:
+    sx = (kp[11][0] + kp[12][0]) / 2
+    sy = (kp[11][1] + kp[12][1]) / 2
+    hx = (kp[23][0] + kp[24][0]) / 2
+    hy = (kp[23][1] + kp[24][1]) / 2
+    return float(hx), float(hy), float(math.hypot(sx - hx, sy - hy))
 
 
-def _extend(track, blobs, times, direction, torso, used) -> None:
-    while True:
-        keys = sorted(track)
-        k1, k2 = (keys[-2], keys[-1]) if direction == 1 else (keys[1], keys[0])
-        p1, p2 = track[k1][1], track[k2][1]
-        nk = k2 + direction
-        if not 0 <= nk < len(blobs) or abs(times[nk] - times[k2]) > MAX_STEP_S:
-            return
-        f = (times[nk] - times[k2]) / (times[k2] - times[k1])  # 1 for evenly spaced frames
-        px, py = p2.x + f * (p2.x - p1.x), p2.y + f * (p2.y - p1.y)
-        gate = GATE[0] * torso + GATE[1] * f * math.hypot(p2.x - p1.x, p2.y - p1.y)
-        best = None
-        for iq, q in enumerate(blobs[nk]):
-            if (nk, iq) in used:
-                continue
-            d = math.hypot(q.x - px, q.y - py)
-            if d <= gate and (best is None or d < best[0]):
-                best = (d, iq, q)
-        if best is None:
-            return
-        track[nk] = (best[1], best[2])
+class _Poses:
+    """Everyone's pose at a time: the nearest frame within POSE_WITHIN_S with a
+    torso and a wrist (None if there is none)."""
 
+    def __init__(self, people: list[PoseSequence]) -> None:
+        self.people = people
+        self._cache: dict[tuple[int, int], tuple[np.ndarray, float] | None] = {}
 
-def _hand_distance(w: _Frames, k: int, b: Blob) -> float | None:
-    """Torso lengths from the ball to the nearer wrist (None if unknown)."""
-    torso = w.torso[k]
-    ds = [math.hypot(b.x - p[0], b.y - p[1]) for p in w.wrists[k] if np.isfinite(p).all()]
-    if not ds or not math.isfinite(torso) or torso <= 0:
+    def at(self, p: int, t: float) -> tuple[np.ndarray, float] | None:
+        seq = self.people[p]
+        f0 = round(t * seq.fps)
+        key = (p, f0)
+        if key not in self._cache:
+            self._cache[key] = self._find(seq, f0)
+        return self._cache[key]
+
+    @staticmethod
+    def _find(seq: PoseSequence, f0: int) -> tuple[np.ndarray, float] | None:
+        for d in range(int(POSE_WITHIN_S * seq.fps) + 1):
+            for f in (f0 - d, f0 + d) if d else (f0,):
+                if 0 <= f < seq.num_frames:
+                    kp = seq.keypoints[f]
+                    torso = _hip_and_torso(kp)[2]
+                    wrists = np.isfinite(kp[[_LEFT_WRIST, _RIGHT_WRIST]]).all(axis=1).any()
+                    if math.isfinite(torso) and torso > 0 and wrists:
+                        return kp, torso
         return None
-    return min(ds) / torso
+
+    def hand(self, p: int, t: float, x: float, y: float) -> tuple[float, bool] | None:
+        """Torso lengths from (x, y) to person p's nearer wrist, and whether above the knees."""
+        a = self.at(p, t)
+        if a is None:
+            return None
+        kp, torso = a
+        ds = [
+            math.hypot(x - kp[w][0], y - kp[w][1])
+            for w in (_LEFT_WRIST, _RIGHT_WRIST)
+            if np.isfinite(kp[w]).all()
+        ]
+        if not ds:
+            return None
+        knees = [kp[i][1] for i in (25, 26) if math.isfinite(kp[i][1])]
+        knee = sum(knees) / len(knees) if knees else math.inf
+        return min(ds) / torso, y <= knee
+
+    def on_body(self, t: float, x: float, y: float) -> bool:
+        for p in range(len(self.people)):
+            a = self.at(p, t)
+            if a is not None and _on_body(x, y, a[0], a[1]):
+                return True
+        return False
 
 
-def _at_racket(w: _Frames, k: int, b: Blob) -> float | None:
-    """The distance to the nearer wrist if the ball is within reach and above the knees."""
-    if math.isfinite(w.knee_y[k]) and b.y > w.knee_y[k]:
-        return None  # bounced on the ground
-    d = _hand_distance(w, k, b)
-    return d if d is not None and d <= REACH else None
+def _segment_distance(px: float, py: float, a: np.ndarray, b: np.ndarray) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n = dx * dx + dy * dy
+    u = 0.0 if n == 0 else max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / n))
+    return math.hypot(px - (a[0] + u * dx), py - (a[1] + u * dy))
 
 
-def hit(frames: list[BallFrame], seq: PoseSequence, contact_s: float) -> bool:
-    """Whether the ball is seen leaving the racket around contact_s."""
-    w = _window(frames, seq, contact_s)
-    blobs = _moving(w)
-    lo, hi = CONTACT_S
-    for track in _tracks(blobs, w.torso, w.t):
-        (k0, a), (k1, b) = track[0], track[min(2, len(track) - 1)]
-        # leaving the racket
-        if lo <= w.t[k0] - contact_s <= hi:
-            d0 = _at_racket(w, k0, a)
-            kf, f = track[min(AWAY_FRAMES, len(track) - 1)]
-            d1 = _hand_distance(w, kf, f)
-            if d0 is not None and d1 is not None and d1 - d0 > AWAY:
-                speed = math.hypot(b.x - a.x, b.y - a.y) / w.torso[k0] / (w.t[k1] - w.t[k0])
-                if speed >= LEAVE_SPEED:
-                    return True
-        # coming to the racket and turned there
-        (ke, e), (kp, p) = track[-1], track[-2]
-        if not lo <= w.t[ke] - contact_s <= hi or _at_racket(w, ke, e) is None:
-            continue
-        torso = w.torso[ke]
-        vx, vy = (e.x - p.x) / (w.t[ke] - w.t[kp]), (e.y - p.y) / (w.t[ke] - w.t[kp])
-        for gap in (1, 2):  # the next frame or the one after
-            kn = ke + gap
-            if kn >= len(blobs):
-                break
-            dt = w.t[kn] - w.t[ke]
-            px, py = e.x + vx * dt, e.y + vy * dt
-            for q in blobs[kn]:
-                off = math.hypot(q.x - px, q.y - py) / torso
-                jump = math.hypot(q.x - e.x, q.y - e.y) / torso
-                sizes = max(q.size, e.size) / min(q.size, e.size)
-                speed = jump / dt
-                if (
-                    off >= TURN_OFF
-                    and jump <= TURN_JUMP * dt * ANALYSIS_FPS
-                    and sizes <= TURN_SIZES
-                    and q.aspect <= TURN_ASPECT
-                    and speed >= LEAVE_SPEED
-                ):
-                    return True
+def _on_body(x: float, y: float, kp: np.ndarray, torso: float) -> bool:
+    if np.isfinite(kp[0]).all() and math.hypot(x - kp[0][0], y - kp[0][1]) <= HEAD_RADIUS * torso:
+        return True
+    for i, j in _LIMBS:
+        if np.isfinite(kp[i]).all() and np.isfinite(kp[j]).all():
+            if _segment_distance(x, y, kp[i], kp[j]) <= LIMB_RADIUS * torso:
+                return True
     return False
 
 
+# --- Tracks ---------------------------------------------------------------------
+
+Point = tuple[float, float, float, float, float]  # t, x, y, score, area
+
+
+class _Grid:
+    """Candidates of a frame by square cells, for lookups near a point."""
+
+    def __init__(self, blobs: list[Blob], cell: float) -> None:
+        self.cell = cell
+        self.blobs = blobs
+        self.cells: dict[tuple[int, int], list[int]] = {}
+        for k, b in enumerate(blobs):
+            self.cells.setdefault((math.floor(b.x / cell), math.floor(b.y / cell)), []).append(k)
+
+    def near(self, x: float, y: float, r: float) -> list[int]:
+        c = self.cell
+        out = []
+        for gx in range(math.floor((x - r) / c), math.floor((x + r) / c) + 1):
+            for gy in range(math.floor((y - r) / c), math.floor((y + r) / c) + 1):
+                for k in self.cells.get((gx, gy), ()):
+                    b = self.blobs[k]
+                    if (b.x - x) ** 2 + (b.y - y) ** 2 <= r * r:
+                        out.append(k)
+        return out
+
+
+def tracks(frames: list[tuple[float, list[Blob]]], width: int, height: int) -> list[list[Point]]:
+    """The ball's paths: three candidates in a row moving evenly (the middle one
+    a likely ball), extended both ways while a candidate is where it should be."""
+    step = MAX_STEP * max(width, height)
+    times = [t for t, _ in frames]
+    blobs = [b for _, b in frames]
+    grids = [_Grid(b, max(8.0, step / 2)) for b in blobs]
+    used: list[set[int]] = [set() for _ in blobs]
+    out: list[list[Point]] = []
+    for i in range(1, len(blobs) - 1):
+        if not blobs[i]:
+            continue
+        d1, d2 = times[i] - times[i - 1], times[i + 1] - times[i]
+        if d1 <= 0 or d2 <= 0 or d1 > MAX_GAP_S or d2 > MAX_GAP_S:
+            continue
+        for k1 in sorted(range(len(blobs[i])), key=lambda k: -blobs[i][k].score):
+            b1 = blobs[i][k1]
+            if k1 in used[i] or b1.score < SEED_SCORE:
+                continue
+            best = None
+            for k0 in grids[i - 1].near(b1.x, b1.y, step * d1 * ANALYSIS_FPS):
+                if k0 in used[i - 1]:
+                    continue
+                b0 = blobs[i - 1][k0]
+                vx, vy = (b1.x - b0.x) / d1, (b1.y - b0.y) / d1
+                if math.hypot(vx, vy) / ANALYSIS_FPS < MIN_STEP_PX:
+                    continue
+                px, py = b1.x + vx * d2, b1.y + vy * d2
+                tol = SEED_TOL[0] + SEED_TOL[1] * math.hypot(px - b0.x, py - b0.y)
+                for k2 in grids[i + 1].near(px, py, tol):
+                    if k2 in used[i + 1]:
+                        continue
+                    b2 = blobs[i + 1][k2]
+                    err = math.hypot(b2.x - px, b2.y - py) / 2 - 0.5 * (b0.score + b2.score)
+                    if best is None or err < best[0]:
+                        best = (err, k0, k2)
+            if best is None:
+                continue
+            path = {i - 1: best[1], i: k1, i + 1: best[2]}
+            for direction in (1, -1):
+                _extend(path, direction, times, blobs, grids, used)
+            if len(path) >= MIN_TRACK:
+                for j, k in path.items():
+                    used[j].add(k)
+                out.append(
+                    [
+                        (times[j], b.x, b.y, b.score, b.area)
+                        for j, k in sorted(path.items())
+                        for b in [blobs[j][k]]
+                    ]
+                )
+    return out
+
+
+def _extend(path, direction, times, blobs, grids, used) -> None:
+    keys = sorted(path)
+    last, prev = (keys[-1], keys[-2]) if direction == 1 else (keys[0], keys[1])
+    j = last
+    while (
+        0 <= j + direction < len(blobs)
+        and abs(times[j + direction] - times[last]) <= MAX_GAP_S + 1e-9
+    ):
+        j += direction
+        pl, pp = blobs[last][path[last]], blobs[prev][path[prev]]
+        vx = (pl.x - pp.x) / (times[last] - times[prev])
+        vy = (pl.y - pp.y) / (times[last] - times[prev])
+        dt = times[j] - times[last]
+        px, py = pl.x + vx * dt, pl.y + vy * dt
+        r = GATE[0] + GATE[1] * math.hypot(vx, vy) * abs(dt)
+        best = None
+        for q in grids[j].near(px, py, r):
+            if q in used[j]:
+                continue
+            b = blobs[j][q]
+            d = math.hypot(b.x - px, b.y - py) - 0.5 * b.score
+            if best is None or d < best[0]:
+                best = (d, q)
+        if best is None:
+            continue
+        path[j] = best[1]
+        prev, last = last, j
+
+
+def _smooth(head: list[Point]) -> bool:
+    """Whether the points lie on a parabola in time (each of x and y)."""
+    t = np.array([p[0] for p in head]) - head[0][0]
+    a = np.stack([np.ones_like(t), t, t * t], axis=1)
+    res = 0.0
+    for k in (1, 2):
+        v = np.array([p[k] for p in head])
+        c = np.linalg.solve(a.T @ a, a.T @ v)
+        res += float(((v - a @ c) ** 2).sum())
+    xs = np.array([p[1] for p in head])
+    ys = np.array([p[2] for p in head])
+    step = float(np.hypot(np.diff(xs), np.diff(ys)).mean())
+    return math.sqrt(res / len(head)) <= SMOOTH[0] + SMOOTH[1] * step
+
+
+# --- Hits -------------------------------------------------------------------------
+
+
+@dataclass
+class _Event:
+    t: float
+    person: int
+    reach: float
+    track: list[Point]
+    size: float = 0.0
+
+
+def hits(frames: list[BallFrame], people: list[PoseSequence]) -> list[Hit]:
+    """Who sent the ball away, and when, over everyone on court (in time order)."""
+    if not people or not frames:
+        return []
+    width, height = people[0].width, people[0].height
+    poses = _Poses(people)
+    seen = [(f.t, [b for b in f.blobs if not poses.on_body(f.t, b.x, b.y)]) for f in frames]
+    events = [
+        e
+        for tr in tracks(seen, width, height)
+        if _inside(tr, width, height)
+        for e in [_leaving(tr, poses)]
+        if e is not None
+    ]
+    events.sort(key=lambda e: (e.t, e.person))
+    events = _not_tosses(_not_down(_one_per_person(events)))
+    kept: list[_Event] = []
+    for e in sorted(events, key=lambda e: e.reach):
+        if not any(abs(e.t - k.t) <= ONE_AT_A_TIME_S for k in kept):
+            kept.append(e)
+    kept.sort(key=lambda e: (e.t, e.person))
+    return [
+        Hit(e.t, e.person, e.reach, tuple((p[0], p[1], p[2]) for p in e.track), e.size)
+        for e in kept
+    ]
+
+
+def _inside(track: list[Point], width: int, height: int) -> bool:
+    mx, my = EDGE * width, EDGE * height
+
+    def ok(p: Point) -> bool:
+        return mx <= p[1] <= width - mx and my <= p[2] <= height - my
+
+    return ok(track[0]) and sum(ok(p) for p in track) >= 0.8 * len(track)
+
+
+def _leaving(track: list[Point], poses: _Poses) -> _Event | None:
+    """The person the track leaves (nearest hand where it started), if any."""
+    t0, x0, y0 = track[0][:3]
+    travel = max(math.hypot(p[1] - x0, p[2] - y0) for p in track)
+    head = track[:8]
+    if len(track) < MIN_TRACK or travel < MIN_TRAVEL_PX or not _smooth(head):
+        return None
+    t1, x1, y1 = head[min(3, len(head) - 1)][:3]
+    vx, vy = (x1 - x0) / (t1 - t0), (y1 - y0) / (t1 - t0)
+    best = None
+    for p in range(len(poses.people)):
+        back = []
+        for k in range(math.floor(BACK_S * ANALYSIS_FPS + 1e-9) + 1):
+            s = k / ANALYSIS_FPS
+            h = poses.hand(p, t0 - s, x0 - vx * s, y0 - vy * s)
+            if h is not None and h[1]:
+                back.append((h[0], t0 - s))
+        if not back:
+            continue
+        d0, tc = min(back)
+        a = poses.at(p, tc)
+        if d0 > REACH or a is None or travel < MIN_TRAVEL * a[1]:
+            continue
+        away = 0.0
+        for t, x, y, *_ in track[1 : LOOK + 1]:
+            h = poses.hand(p, t, x, y)
+            if h is not None:
+                away = max(away, h[0] - d0)
+        if away < AWAY:
+            continue
+        if best is None or d0 < best.reach:
+            best = _Event(tc, p, d0, track, float(np.median([q[4] for q in head])) / a[1] ** 2)
+    if best is not None:
+        start = poses.hand(best.person, t0, x0, y0)
+        if start is None or not start[1]:
+            return None  # the ball starts below the knees: off the ground
+    return best
+
+
+def _one_per_person(events: list[_Event]) -> list[_Event]:
+    out: list[_Event] = []
+    for e in events:
+        if not any(f.person == e.person and abs(e.t - f.t) <= SAME_PERSON_S for f in out):
+            out.append(e)
+    return out
+
+
+def _direction(e: _Event) -> tuple[float, float]:
+    tr = e.track
+    k = min(3, len(tr) - 1)
+    return tr[k][1] - tr[0][1], tr[k][2] - tr[0][2]
+
+
+def _upright(e: _Event, up: bool) -> bool:
+    """Whether the ball was sent straight up (or down)."""
+    dx, dy = _direction(e)
+    return (dy < 0 if up else dy > 0) and abs(dx) <= TOSS_SLANT * abs(dy)
+
+
+def _not_tosses(events: list[_Event]) -> list[_Event]:
+    """Without the toss of a serve: the ball sent straight up, then sent away by
+    the same person within TOSS_S."""
+    out = []
+    for i, e in enumerate(events):
+        after = [f for f in events[i + 1 :] if 0 < f.t - e.t <= TOSS_S]
+        if after and after[0].person == e.person and _upright(e, up=True):
+            continue
+        out.append(e)
+    return out
+
+
+def _not_down(events: list[_Event]) -> list[_Event]:
+    """Without the ball sent straight down: bounced before a serve, dropped.
+    (No hit in the evaluation videos went straight down.)"""
+    return [e for e in events if not _upright(e, up=False)]
+
+
+# --- Saving -----------------------------------------------------------------------
+
+
 def frames_to_array(frames: list[BallFrame]) -> tuple[np.ndarray, np.ndarray]:
-    """(times (n,), blobs (m, 5): frame number, x, y, size, aspect), for saving."""
+    """(times (n,), blobs (m, 5): frame number, x, y, area, score), for saving."""
     times = np.array([f.t for f in frames], dtype=np.float64)
-    rows = [(k, b.x, b.y, b.size, b.aspect) for k, f in enumerate(frames) for b in f.blobs]
+    rows = [(k, b.x, b.y, b.area, b.score) for k, f in enumerate(frames) for b in f.blobs]
     return times, np.array(rows, dtype=np.float64).reshape(-1, 5)
 
 
 def frames_from_array(times: np.ndarray, rows: np.ndarray) -> list[BallFrame]:
     per: list[list[Blob]] = [[] for _ in times]
-    for k, x, y, size, aspect in rows:
-        per[int(k)].append(Blob(float(x), float(y), float(size), float(aspect)))
+    for k, x, y, area, score in rows:
+        per[int(k)].append(Blob(float(x), float(y), float(area), float(score)))
     return [BallFrame(float(t), tuple(b)) for t, b in zip(times, per, strict=True)]
 
 
 assert NUM_LANDMARKS == 33
+
+if __name__ == "__main__":
+    PHONE_NET.write_text(phone_net(), encoding="utf-8", newline="\n")
+    print(f"wrote {PHONE_NET}")

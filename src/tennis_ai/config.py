@@ -91,13 +91,26 @@ class AnalysisConfig:
     # much quieter is the ball bounced before a serve, not a stroke.
     serve_bounce_s: float = 5.0
     bounce_quieter_db: float = 8.0
-    # Swings that do not send the ball away are not strokes, when the ball is
-    # found in the video (ball.py) ...
+    # Shots are counted from the ball when it is found in the video (ball.py):
+    # each time someone sends it away is a shot ...
     use_ball: bool = True
-    # ... and seen leaving the racket in at least this share of the faster
-    # half of the swings (on 80 SwingVision clips: used in 11, where it
-    # dropped 28 swings that hit nothing and 3 real strokes).
-    ball_min_seen: float = 0.5
+    # ... when it was seen sent away at least this many times per swing found
+    # from the motion (else it is too small, blurred or hidden in this video,
+    # and the motion alone counts). The motion finds too many swings with
+    # several people on court (moving about, getting ready), hence a low share.
+    ball_min_seen: float = 0.25
+    # A shot counted from the ball is the swing this close to it (s), or
+    # without one the fastest movement of the hands this close.
+    ball_swing_s: float = 0.45
+    # A hit without a swing of that person this close counts only when the ball
+    # looks next to them: at least this big (ball.Hit.size, pixels over the
+    # torso length squared), not a ball of another court passing far behind.
+    # (Real hits in pro serve practice all came with a swing; on far-away
+    # players the motion misses many, so a near-looking ball is enough.)
+    ball_alone_size: float = 0.0008
+    # The ball is used only when at least this share of its hits come with the
+    # hitter's swing: else they are mostly balls of other courts.
+    ball_min_with_swing: float = 0.15
     reversal_speed_ratio: float = 0.2  # swing starts/ends where speed < ratio * peak
     max_backswing_s: float = 0.8
     max_followthrough_s: float = 0.8

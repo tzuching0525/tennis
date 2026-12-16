@@ -13,6 +13,7 @@ from .config import AnalysisConfig
 from .pose import PoseSequence, clean_pose
 from .rating import ShotRating, rate_shot
 from .swing import (
+    BodyMotion,
     Orientation,
     SwingFeatures,
     compute_body_motion,
@@ -38,7 +39,7 @@ class Shot:
     swing_speed_ms: float | None = None
     ball_speed_kmh: float | None = None
     model_inputs: list[float] | None = None  # what the learned models saw
-    ball_seen: bool | None = None  # the ball seen leaving the racket (None: not looked for)
+    ball_seen: bool | None = None  # counted from the ball (None: the ball not used)
 
     @property
     def time_s(self) -> float:
@@ -84,7 +85,7 @@ class Candidate:
     cls: StrokeClass
     inputs: list[float] | None  # learned.inputs, with the learned classifier
     impact_db: float | None = None  # loudness of its impact sound, when the sound confirmed it
-    ball_seen: bool | None = None  # the ball seen leaving the racket (None: not looked for)
+    ball_seen: bool | None = None  # counted from the ball (None: the ball not used)
 
 
 @dataclass
@@ -97,31 +98,33 @@ class Analysis:
     # With a soundtrack: how many swings an impact sound confirmed, how many
     # it ruled out, and how late the sound was (s).
     sound: dict | None = None
-    # With the ball looked for: how many swings sent it away, how many did not.
+    # With the ball looked for (analyze_people): how many times it was sent
+    # away, how many swings the motion found, and whether the shots were
+    # counted from the ball.
     ball: dict | None = None
 
 
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
-    return analyze(seq, cfg).shots
+    return analyze_people([seq], cfg)[0].shots
 
 
 def analyze(
     seq: PoseSequence,
     cfg: AnalysisConfig | None = None,
     impacts: list[sound.Impact] | None = None,
-    balls: list[ball.BallFrame] | None = None,
+    hits: list[float] | None = None,
 ) -> Analysis:
     """Shots plus what the display needs: the detected orientation and the cleaned pose.
 
     impacts: the impact sounds in the video's soundtrack (sound.impacts), or None
     without one. When some swing lines up with one, swings without an impact
     sound are not strokes.
-    balls: the ball looked for in the video (ball.BallFinder), or None. When the
-    ball is seen leaving the racket, swings that do not send it away are not
-    strokes. Taken from the pose (seq.balls) when not given.
+    hits: when the shots are counted from the ball (analyze_people), the times
+    this person sent it away (ball.hits). Each is a shot: the swing at it, or
+    the fastest movement of the hands around it when no swing was found; other
+    swings are not.
     """
     cfg = cfg or AnalysisConfig()
-    balls = seq.balls if balls is None else balls
     view = estimate_view(seq.world) if cfg.view_correction != "off" else None
     corrected = view is not None and (
         cfg.view_correction == "on"
@@ -136,21 +139,11 @@ def analyze(
 
     candidates: list[Candidate] = []
     for contact in detect_swings(motion, cfg):
-        feats = extract_features(motion, contact, cfg)
-        if feats.path_length < cfg.min_swing_path:
-            continue
-        wrist = wrist_speed_ms(seq, motion.orientation, feats, cfg)
-        if cfg.classifier == "learned":
-            x = learned.inputs(
-                feats, learned.wrists_at_contact(seq, motion.orientation, feats, wrist, cfg)
-            )
-            candidates.append(Candidate(feats, wrist, learned.classify(x), x))
-        else:
-            candidates.append(Candidate(feats, wrist, classify_swing(feats, cfg), None))
-
+        cand = _candidate(seq, motion, contact, cfg)
+        if cand.features.path_length >= cfg.min_swing_path:
+            candidates.append(cand)
     candidates = [c for c in candidates if in_picture(shown, c.features.contact_frame, cfg)]
     candidates, sound_check = by_sound(candidates, impacts, cfg)
-    candidates, ball_check = by_ball(candidates, balls, shown, cfg)
 
     # The speed floor is for 3D wrist speeds; without 3D landmarks the speed is
     # estimated from the 2D pose and reads low, so only the comparison applies.
@@ -159,9 +152,13 @@ def analyze(
     min_ms = cfg.min_wrist_ms if seq.world is not None else 0.0
     if seq.world is None:
         cfg = cfg.with_overrides(serve_routine_ratio=0.0, serve_pause_ratio=0.0)
+    if hits is None:
+        strokes = real_strokes(candidates, cfg, min_ms)
+    else:
+        strokes = from_ball(candidates, hits, seq, motion, cfg)
 
     shots: list[Shot] = []
-    for cand in real_strokes(candidates, cfg, min_ms):
+    for cand in strokes:
         feats, wrist, cls = cand.features, cand.wrist_ms, cand.cls
         stroke = cls.stroke
         if stroke == "overhead" and is_serve(feats.contact_time_s, wrist, shots, cfg):
@@ -177,7 +174,116 @@ def analyze(
         shots.append(shot)
 
     _rate_by_motion(shots)
-    return Analysis(shots, motion.orientation, shown, view, corrected, sound_check, ball_check)
+    return Analysis(shots, motion.orientation, shown, view, corrected, sound_check, None)
+
+
+def _candidate(
+    seq: PoseSequence, motion: BodyMotion, contact: int, cfg: AnalysisConfig
+) -> Candidate:
+    """The swing with contact at frame contact, classified."""
+    feats = extract_features(motion, contact, cfg)
+    wrist = wrist_speed_ms(seq, motion.orientation, feats, cfg)
+    if cfg.classifier == "learned":
+        x = learned.inputs(
+            feats, learned.wrists_at_contact(seq, motion.orientation, feats, wrist, cfg)
+        )
+        return Candidate(feats, wrist, learned.classify(x), x)
+    return Candidate(feats, wrist, classify_swing(feats, cfg), None)
+
+
+def from_ball(
+    candidates: list[Candidate],
+    hits: list[float],
+    seq: PoseSequence,
+    motion: BodyMotion,
+    cfg: AnalysisConfig,
+) -> list[Candidate]:
+    """One stroke per time the ball was sent away (hits, s), at that time: the
+    nearest swing within cfg.ball_swing_s, else one made at the fastest
+    movement of the hands within that (or at that time if it is not known)."""
+    out: list[Candidate] = []
+    free = list(candidates)
+    for t in sorted(hits):
+        near = [c for c in free if abs(c.features.contact_time_s - t) <= cfg.ball_swing_s]
+        if near:
+            cand = min(near, key=lambda c: abs(c.features.contact_time_s - t))
+            free.remove(cand)
+        else:
+            speed = np.fmax(motion.dominant_speed, motion.other_speed)
+            lo = max(0, math.ceil((t - cfg.ball_swing_s) * seq.fps))
+            hi = min(len(speed), math.floor((t + cfg.ball_swing_s) * seq.fps) + 1)
+            frame = min(max(round(t * seq.fps), 0), seq.num_frames - 1)
+            window = np.nan_to_num(speed[lo:hi], nan=0.0)
+            if hi > lo and window.max() > 0:
+                frame = lo + int(np.argmax(window))
+            cand = _candidate(seq, motion, frame, cfg)
+        frame = min(max(round(t * seq.fps), 0), seq.num_frames - 1)
+        feats = replace(cand.features, contact_time_s=t, contact_frame=frame)
+        out.append(replace(cand, features=feats, ball_seen=True))
+    out.sort(key=lambda c: c.features.contact_time_s)
+    return out
+
+
+def analyze_people(
+    people: list[PoseSequence],
+    cfg: AnalysisConfig | None = None,
+    impacts: list[sound.Impact] | None = None,
+) -> list[Analysis]:
+    """Everyone on court (people[k] is person k): their analyses, the shots
+    counted from the ball when it was found in the video (their .balls), else
+    from the motion, only one person hitting at a time.
+
+    A hit counts when the hitter swung then (the motion found a swing within
+    cfg.ball_swing_s), or when the ball looks next to them
+    (cfg.ball_alone_size). The ball is used when its hits are at least
+    cfg.ball_min_seen of the swings the motion found, and at least
+    cfg.ball_min_with_swing of them came with a swing.
+    """
+    cfg = cfg or AnalysisConfig()
+    by_motion = [analyze(seq, cfg, impacts) for seq in people]
+    frames = next((seq.balls for seq in people if seq.balls is not None), None)
+    if frames is None or not cfg.use_ball:
+        return _one_hit(by_motion, cfg)
+    mine = [[s.time_s for s in a.shots] for a in by_motion]
+    found, with_swing = counted_hits(ball.hits(frames, people), mine, cfg)
+    swings = len(_together([t for m in mine for t in m], ball.ONE_AT_A_TIME_S))
+    used = (
+        bool(found)
+        and len(found) >= cfg.ball_min_seen * swings
+        and with_swing >= cfg.ball_min_with_swing
+    )
+    check = {"hits": len(found), "swings": swings, "with_swing": round(with_swing, 2), "used": used}
+    if not used:
+        return [replace(a, ball=check) for a in _one_hit(by_motion, cfg)]
+    return [
+        replace(analyze(seq, cfg, impacts, [h.t for h in found if h.person == k]), ball=check)
+        for k, seq in enumerate(people)
+    ]
+
+
+def counted_hits(
+    hits: list[ball.Hit], swings: list[list[float]], cfg: AnalysisConfig
+) -> tuple[list[ball.Hit], float]:
+    """The hits that count (those with a swing of the hitter within
+    cfg.ball_swing_s, or a ball that looks next to them), and the share of all
+    hits that came with a swing. swings[k]: the times person k swung."""
+    swung = [any(abs(t - h.t) <= cfg.ball_swing_s for t in swings[h.person]) for h in hits]
+    kept = [h for h, w in zip(hits, swung, strict=True) if w or h.size >= cfg.ball_alone_size]
+    return kept, (sum(swung) / len(hits) if hits else 0.0)
+
+
+def _one_hit(results: list[Analysis], cfg: AnalysisConfig) -> list[Analysis]:
+    kept = one_hit_at_a_time([a.shots for a in results], cfg)
+    return [replace(a, shots=shots) for a, shots in zip(results, kept, strict=True)]
+
+
+def _together(times: list[float], within: float) -> list[float]:
+    """The times, those within `within` of the one kept before them left out."""
+    out: list[float] = []
+    for t in sorted(times):
+        if not out or t - out[-1] > within:
+            out.append(t)
+    return out
 
 
 def in_picture(pose: PoseSequence, frame: int, cfg: AnalysisConfig) -> bool:
@@ -256,36 +362,6 @@ def by_sound(
         "dropped": len(candidates) - len(kept),
         "delay_s": round(delay, 2),
         "heard": round(heard, 2),
-        "used": used,
-    }
-    return (kept, check) if used else (candidates, check)
-
-
-def by_ball(
-    candidates: list[Candidate],
-    frames: list[ball.BallFrame] | None,
-    pose: PoseSequence,
-    cfg: AnalysisConfig,
-) -> tuple[list[Candidate], dict | None]:
-    """The candidates that sent the ball away (ball.hit), and a summary.
-
-    pose is the player as filmed (cleaned). Left as they are when the ball was
-    not looked for, with ball checking off, or when the ball is not seen
-    leaving the racket in most of the faster half of the swings: then it is
-    too small, too blurred or hidden in this video, and missing it says little.
-    """
-    if frames is None or not cfg.use_ball:
-        return candidates, None
-    seen = [ball.hit(frames, pose, c.features.contact_time_s) for c in candidates]
-    candidates = [replace(c, ball_seen=s) for c, s in zip(candidates, seen, strict=True)]
-    kept = [c for c in candidates if c.ball_seen]
-    share = faster_half_share(candidates, seen)
-    used = bool(kept) and share >= cfg.ball_min_seen
-    check = {
-        "frames": len(frames),
-        "confirmed": len(kept),
-        "dropped": len(candidates) - len(kept),
-        "seen": round(share, 2),
         "used": used,
     }
     return (kept, check) if used else (candidates, check)
