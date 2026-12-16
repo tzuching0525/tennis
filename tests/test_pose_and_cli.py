@@ -157,6 +157,30 @@ def test_the_tracker_keeps_numbers_and_counts_people():
     assert [n for n, _ in tracker.update(t, {}, [(None, _person_at(600, 200, 12))])] == [3]
 
 
+def test_someone_lost_and_found_again_is_the_same_person():
+    """The tracker lost 1 (a bad pose, a dive) and took them for someone new:
+    found again soon, near, about their size, they are 1 again."""
+    from tennis_ai.video import JOIN_S, _joined
+
+    def seen(t0: float, t1: float, x: float, size: float, y: float = 400.0):
+        return [(float(t), x, y, size) for t in np.arange(t0, t1, 1 / 30)]
+
+    one = seen(0, 3, 500, 30)
+    other = seen(0, 12, 900, 15, y=200)  # the other player, all along
+    assert _joined([(1, one), (2, other), (3, seen(4.2, 12, 560, 45))]) == {3: 1}
+    # Lost twice: both later numbers are 1.
+    three = seen(4.2, 7, 560, 45)
+    assert _joined([(3, three), (1, one), (4, seen(8, 12, 600, 40)), (2, other)]) == {3: 1, 4: 1}
+    for later in (
+        seen(3 + JOIN_S + 0.1, 12, 560, 45),  # lost too long
+        seen(4.2, 12, 560, 70),  # much bigger
+        seen(4.2, 12, 500 + 30 * 20, 30),  # too far to have run there
+        seen(2, 12, 560, 30),  # seen with 1 at once: someone else
+    ):
+        assert _joined([(1, one), (2, other), (3, later)]) == {}
+    assert _joined([]) == {} and _joined([(1, [])]) == {}
+
+
 def test_people_on_court_leave_out_those_passing_by():
     from tennis_ai.video import _people_on_court
 

@@ -6,7 +6,7 @@ import {
   DEFAULT_CONFIG, JOINT_NAMES, SKELETON_EDGES, analyzePeople, labelOptions, oneHitAtATime, resample,
 } from './core/analysis.js';
 import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
-import { PoseEngine, peopleOnCourt, torsoSize } from './core/pose-engine.js';
+import { PoseEngine, joinedPeople, peopleOnCourt, torsoCentre, torsoSize } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
 import { BallFinder, paths as ballPaths } from './core/ball.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
@@ -292,7 +292,8 @@ function summaryStats(shots) {
   };
 }
 
-function renderSummary(el, shots, extra = '') {
+// others: the opponent's shots seen in the ball only (counted, nothing else known).
+function renderSummary(el, shots, extra = '', others = 0) {
   const st = summaryStats(shots);
   el.replaceChildren();
   const grid = document.createElement('div');
@@ -307,7 +308,7 @@ function renderSummary(el, shots, extra = '') {
     d.append(b, span);
     grid.append(d);
   };
-  stat(String(st.count), '擊球數');
+  stat(String(st.count + others), '擊球數');
   stat(fmt(st.score), '平均分數');
   stat(fmt(st.groundSpeed), '落地球估計 km/h');
   stat(fmt(st.serveSpeed), '發球估計 km/h');
@@ -661,6 +662,18 @@ async function analyzeVideoFile(file) {
 // the most seen and largest first.
 function peopleIn(frames, engine, dt) {
   const counted = new Set(engine.tracker ? engine.tracker.confirmed() : []);
+  // Someone the tracker lost and took for someone new when found again keeps
+  // their first number (video._joined).
+  const seen = new Map();
+  for (const f of frames) {
+    for (const q of f.people) {
+      if (!counted.has(q.number)) continue;
+      if (!seen.has(q.number)) seen.set(q.number, []);
+      seen.get(q.number).push([f.t, ...torsoCentre(q.points), torsoSize(q.points)]);
+    }
+  }
+  const joined = joinedPeople([...seen.entries()].map(([number, s]) => ({ number, seen: s })));
+  for (const f of frames) for (const q of f.people) if (joined.has(q.number)) q.number = joined.get(q.number);
   const sizes = new Map();
   for (const f of frames) {
     for (const q of f.people) {
@@ -854,7 +867,11 @@ function soundNote(checks) {
 // What the ball did (pipeline.analyze_people's check, the same for everyone).
 function ballNote(check) {
   if (!check) return '';
-  if (check.used) return `看到球被打出去 ${check.hits} 次，擊球數從球算`;
+  if (check.used) {
+    const back = check.back && check.back.length
+      ? `；對面 ${check.back.length} 拍：對面的人太小或沒拍到，從球被打回來推算（只有拍數）` : '';
+    return `看到球被打出去 ${check.hits} 次，擊球數從球算${back}`;
+  }
   if (check.hits && check.with_swing < analysisConfig().ball_min_with_swing) {
     return '看到的球大多不是球員打出去的（可能是旁邊球場的球），只用動作判斷';
   }
@@ -875,6 +892,7 @@ function showVideoResult(name, players, frames) {
     sound: soundNote(players.map((pl) => pl.result.sound)),
     ball: ballNote(main && main.ball),
     shots: vid.shots.map(({ shot, ...rest }) => rest),
+    back: (main && main.ball && main.ball.used && main.ball.back) || [],
   };
   const detected = frames.length ? frames.filter((f) => f.people.length).length / frames.length : 0;
   vid.session.detected = detected;
@@ -905,7 +923,7 @@ function renderVideoSummary() {
   const s = vid.session;
   const shots = s.shots.filter(shownShot);
   const extra = vid.filter ? [s.view, s.ball, s.sound] : [s.people, s.players > 1 ? playerCounts(s.shots, s.players) : '', s.view, s.ball, s.sound, s.tip];
-  renderSummary($('video-summary'), shots, extra.filter(Boolean).join('；'));
+  renderSummary($('video-summary'), shots, extra.filter(Boolean).join('；'), vid.filter ? 0 : (s.back || []).length);
 }
 
 // 全部 / 球員1 / 球員2 …: whose shots are listed (when there are several).
@@ -936,7 +954,18 @@ function jumpToShot(s) {
 
 function renderVideoMarks() {
   const duration = $('player').duration;
-  $('video-marks').replaceChildren(...vid.shots.map((s, i) => {
+  const back = (vid.session.back || []).map((t) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'opponent';
+    b.style.left = `${(100 * t) / duration}%`;
+    b.title = `${t.toFixed(1)} s 對面（從球推算）`;
+    b.setAttribute('aria-label', b.title);
+    b.hidden = vid.filter !== 0;
+    b.addEventListener('click', () => jumpToShot({ t }));
+    return b;
+  });
+  $('video-marks').replaceChildren(...back, ...vid.shots.map((s, i) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.style.left = `${(100 * s.t) / duration}%`;
@@ -952,8 +981,7 @@ function renderVideoMarks() {
 
 function renderVideoShots() {
   renderVideoMarks();
-  const list = $('video-shots');
-  list.replaceChildren(...vid.shots.map((s, i) => {
+  const rows = vid.shots.map((s, i) => {
     const li = shotRow(s, {
       players: vid.players.length,
       onFix: () => {
@@ -966,8 +994,30 @@ function renderVideoShots() {
     });
     li.dataset.index = String(i);
     li.hidden = !shownShot(s);
-    return li;
-  }));
+    return [s.t, li];
+  });
+  for (const t of vid.session.back || []) {
+    const li = opponentRow(t);
+    li.hidden = vid.filter !== 0;
+    li.addEventListener('click', () => jumpToShot({ t }));
+    rows.push([t, li]);
+  }
+  rows.sort((a, b) => a[0] - b[0]);
+  $('video-shots').replaceChildren(...rows.map(([, li]) => li));
+}
+
+// A shot of the opponent seen only in the ball (ball.Rally.came_back): when.
+function opponentRow(t) {
+  const li = document.createElement('li');
+  li.className = 'opponent';
+  const time = document.createElement('span');
+  time.className = 'time';
+  time.textContent = `${t.toFixed(1)}s`;
+  const label = document.createElement('span');
+  label.className = 'label';
+  label.textContent = '對面（從球被打回來推算）';
+  li.append(time, label);
+  return li;
 }
 
 // The ball (ball.js) at t where it was followed: its path over the last half
@@ -1250,7 +1300,7 @@ function renderHistory() {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const st = summaryStats(s.shots);
-    meta.textContent = `${new Date(s.date).toLocaleString('zh-TW')} · ${st.count} 拍 · 平均 ${fmt(st.score)} 分`;
+    meta.textContent = `${new Date(s.date).toLocaleString('zh-TW')} · ${st.count + (s.back || []).length} 拍 · 平均 ${fmt(st.score)} 分`;
     info.append(title, meta);
     const open = document.createElement('button');
     open.textContent = '查看';
@@ -1268,10 +1318,12 @@ function showSessionDetail(s) {
   h.textContent = `${s.name}（${new Date(s.date).toLocaleString('zh-TW')}）`;
   const summary = document.createElement('div');
   const people = s.players > 1 && !s.people ? `共 ${s.players} 人：${playerCounts(s.shots, s.players)}` : '';
-  renderSummary(summary, s.shots, [people, notesOf(s)].filter(Boolean).join('；'));
+  renderSummary(summary, s.shots, [people, notesOf(s)].filter(Boolean).join('；'), (s.back || []).length);
   const list = document.createElement('ol');
   list.className = 'shot-list';
-  list.append(...s.shots.map((shot) => shotRow(shot, { players: s.players || 1 })));
+  const rows = s.shots.map((shot) => [shot.t, shotRow(shot, { players: s.players || 1 })]);
+  for (const t of s.back || []) rows.push([t, opponentRow(t)]);
+  list.append(...rows.sort((a, b) => a[0] - b[0]).map(([, li]) => li));
   const row = document.createElement('div');
   row.className = 'row';
   const csv = document.createElement('button');

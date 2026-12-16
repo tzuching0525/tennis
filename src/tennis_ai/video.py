@@ -488,7 +488,20 @@ def extract_people(
         raise ValueError(f"No frames could be read from {video_path}")
     assert tracker is not None
     balls = finder.finish() if finder is not None else None
-    counted = [(n, found.get(n, {})) for n in tracker.confirmed()]
+    seen = [
+        (
+            n,
+            [
+                (f / fps, *_torso_centre(q[0]), _torso_size(q[0]))
+                for f, q in sorted(found[n].items())
+            ],
+        )
+        for n in tracker.confirmed()
+        if found.get(n)
+    ]
+    for later, earlier in _joined(seen).items():
+        found[earlier].update(found.pop(later))
+    counted = [(n, found[n]) for n in tracker.confirmed() if n in found]
     on_court = _people_on_court(
         [(n, [_torso_size(p[0]) for p in frames.values()]) for n, frames in counted], 1 / fps
     )
@@ -518,6 +531,50 @@ MIN_PERSON_S = 1.0  # people found for less time than this (in all) are left out
 MIN_PRESENCE = (
     0.25  # ... and those found for less than this share of the time the most seen one was
 )
+
+
+JOIN_S = REFIND_S  # someone lost, found again this soon as someone new ...
+JOIN_FRAMES = 15  # ... looking about the same size (over this many frames) ...
+# ... where they could have run to (MAX_JUMP, RUN_SPEED): the same person
+
+
+def _joined(people: list[tuple[int, list[tuple[float, float, float, float]]]]) -> dict[int, int]:
+    """Numbers of people the tracker lost and then took for someone new: later
+    number -> the earlier one's. people: (number, [(t, torso centre x, y,
+    torso length)] in time order) of everyone it counted. The two were never
+    seen together, the later one was first found within JOIN_S of the earlier
+    one's last time, where they could have run to, about their size."""
+    joined: dict[int, int] = {}
+    groups: list[list] = []  # [number, last t, x, y, torso lengths]
+    for number, seen in sorted((q for q in people if q[1]), key=lambda q: (q[1][0][0], q[0])):
+        t, x, y, _ = seen[0]
+        head = max(_middle([s for *_, s in seen[:JOIN_FRAMES]]), 1.0)
+        best = None
+        for g in groups:
+            gap = t - g[1]
+            if gap <= 0 or gap > JOIN_S:
+                continue
+            tail = max(_middle(g[4][-JOIN_FRAMES:]), 1.0)
+            d = math.hypot(x - g[2], y - g[3])
+            if not 1 / MAX_GROWTH <= head / tail <= MAX_GROWTH:
+                continue
+            if d > (MAX_JUMP + RUN_SPEED * gap) * tail:
+                continue
+            if best is None or d < best[0]:
+                best = (d, g)
+        if best is None:
+            groups.append([number, seen[-1][0], seen[-1][1], seen[-1][2], [s for *_, s in seen]])
+            continue
+        g = best[1]
+        joined[number] = g[0]
+        g[1], g[2], g[3] = seen[-1][0], seen[-1][1], seen[-1][2]
+        g[4] += [s for *_, s in seen]
+    return joined
+
+
+def _middle(xs: list[float]) -> float:
+    """The median (the upper middle one of an even count), as pose-engine.js has it."""
+    return sorted(xs)[len(xs) // 2]
 
 
 def _people_on_court(people: list[tuple[int, list[float]]], dt: float) -> list[int]:

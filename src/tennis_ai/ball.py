@@ -19,6 +19,10 @@ sent straight up, then the same person sends it away), nor is the ball sent
 straight down (bounced before a serve, dropped), and only one person can hit
 the ball at a time.
 
+Someone too small or blurred to be followed (the opponent far away) is seen
+in the ball instead: after a player's side hit it, it goes away from them, and
+when it is seen coming back, someone on the other side sent it back.
+
 Everything here is done the same way by the phone app (phone/core/ball.js).
 """
 
@@ -70,6 +74,14 @@ ONE_AT_A_TIME_S = 0.35  # one hit for everyone within this: the ball nearest a h
 TOSS_S = 1.6  # the ball sent up, then sent away by the same person this soon: a toss
 TOSS_SLANT = 0.35  # sideways / upwards, at most, of a toss (and downwards, of a bounce)
 POSE_WITHIN_S = 0.2  # a missing pose is taken from the nearest frame this close
+AWAY_SPEED = 2.0  # torso lengths a second the ball gets farther from a player (or nearer)
+SENT_SCORE = -1.0  # a swing's ball: a track this likely the ball (median score) ...
+SENT_FROM_S = (-0.3, 0.5)  # ... starting by the hand this soon before / after the swing
+BACK_SCORE = -3.0  # the ball coming back: a track this likely the ball (median score) ...
+BACK_POINTS = 8  # ... this long (candidates) ...
+BACK_TRAVEL = 1.0  # ... over this many torso lengths (not one lying still, the player moving) ...
+COME_BACK_S = 0.3  # ... starting this long after the player's side hit it, at least
+RALLY_S = 4.0  # two hits of a side at most this far apart: the ball went over and back once
 
 LIMB_RADIUS = 0.2  # torso lengths around the arms, legs and torso: the body, not the ball
 HEAD_RADIUS = 0.45
@@ -615,29 +627,135 @@ class _Event:
 
 def hits(frames: list[BallFrame], people: list[PoseSequence]) -> list[Hit]:
     """Who sent the ball away, and when, over everyone on court (in time order)."""
-    if not people or not frames:
+    return Rally(frames, people).hits()
+
+
+class Rally:
+    """The ball's paths among the people on court: who hit it, and when it came
+    back from someone not followed."""
+
+    def __init__(self, frames: list[BallFrame], people: list[PoseSequence]) -> None:
+        self.people = people
+        self.poses = _Poses(people)
+        self.paths = paths(frames, people, self.poses) if people else []
+
+    def hits(self) -> list[Hit]:
+        """Who sent the ball away, and when (in time order)."""
+        events = [e for tr in self.paths for e in [_leaving(tr, self.poses)] if e is not None]
+        events.sort(key=lambda e: (e.t, e.person))
+        events = _not_tosses(_not_down(_one_per_person(events)))
+        kept: list[_Event] = []
+        for e in sorted(events, key=lambda e: e.reach):
+            if not any(abs(e.t - k.t) <= ONE_AT_A_TIME_S for k in kept):
+                kept.append(e)
+        kept.sort(key=lambda e: (e.t, e.person))
+        return [
+            Hit(e.t, e.person, e.reach, tuple((p[0], p[1], p[2]) for p in e.track), e.size)
+            for e in kept
+        ]
+
+    def going(self, track, p: int) -> float | None:
+        """How fast the ball gets farther from person p's hips along the track
+        (torso lengths a second, negative: nearer), None when p is seen at too
+        few of its points."""
+        seen = self._seen(track, p)
+        return _slope([s[0] for s in seen], [s[1] for s in seen]) if len(seen) >= 4 else None
+
+    def _seen(self, track, p: int) -> list[tuple[float, float, float]]:
+        """(t, torso lengths from person p's hips, their torso length) along the
+        track, where p is seen."""
+        out = []
+        for q in track:
+            a = self.poses.at(p, q[0])
+            if a is not None:
+                hx, hy, torso = _hip_and_torso(a[0])
+                out.append((q[0], math.hypot(q[1] - hx, q[2] - hy) / torso, torso))
+        return out
+
+    def coming(self, track, p: int) -> bool:
+        """Whether the track is the ball coming back to person p: likely the
+        ball, long enough, moving, and getting nearer to them fast enough."""
+        if len(track) < BACK_POINTS or _median([q[3] for q in track]) < BACK_SCORE:
+            return False
+        seen = self._seen(track, p)
+        if len(seen) < 4:
+            return False
+        moved = math.hypot(track[-1][1] - track[0][1], track[-1][2] - track[0][2])
+        if moved < BACK_TRAVEL * _median([s[2] for s in seen]):
+            return False
+        return _slope([s[0] for s in seen], [s[1] for s in seen]) <= -AWAY_SPEED
+
+    def sent(self, p: int, t: float) -> list[Point] | None:
+        """The ball sent away by person p swinging at t, when the swing gave no
+        hit: a likely track of it that starts by their hand about then and
+        goes away from them (the first, None if there is none)."""
+        for tr in self.paths:
+            t0, x0, y0 = tr[0][:3]
+            if not t + SENT_FROM_S[0] <= t0 <= t + SENT_FROM_S[1]:
+                continue
+            if _median([q[3] for q in tr]) < SENT_SCORE:
+                continue
+            h = self.poses.hand(p, t0, x0, y0)
+            if h is None or h[0] > REACH:
+                continue
+            v = self.going(tr, p)
+            if v is not None and v >= AWAY_SPEED:
+                return tr
+        return None
+
+    def came_back(self, p: int, side: list[float], other: list[float]) -> list[float]:
+        """When someone not followed sent the ball back to person p's side:
+        side are the times p's side hit it, other those someone followed on
+        the other side did. Between two hits of p's side at most RALLY_S apart
+        the ball went over and back once: when no one followed hit it then and
+        a track of it is seen coming back to p (from COME_BACK_S after the
+        first), the start of the first such track."""
+        side = sorted(side)
+        back = sorted(tr[0][0] for tr in self.paths if self.coming(tr, p))
+        out = []
+        for a, b in zip(side[:-1], side[1:], strict=True):
+            if b - a > RALLY_S or any(a < t < b for t in other):
+                continue
+            first = next((t for t in back if a + COME_BACK_S <= t < b), None)
+            if first is not None:
+                out.append(first)
+        return out
+
+
+def paths(frames: list[BallFrame], people: list[PoseSequence], poses: _Poses | None = None):
+    """The tracks hits looks at: of the candidates not on anyone's body, those
+    away from the picture's edges."""
+    if not people:
         return []
+    poses = poses or _Poses(people)
     width, height = people[0].width, people[0].height
-    poses = _Poses(people)
     seen = [(f.t, [b for b in f.blobs if not poses.on_body(f.t, b.x, b.y)]) for f in frames]
-    events = [
-        e
-        for tr in tracks(seen, width, height)
-        if _inside(tr, width, height)
-        for e in [_leaving(tr, poses)]
-        if e is not None
-    ]
-    events.sort(key=lambda e: (e.t, e.person))
-    events = _not_tosses(_not_down(_one_per_person(events)))
-    kept: list[_Event] = []
-    for e in sorted(events, key=lambda e: e.reach):
-        if not any(abs(e.t - k.t) <= ONE_AT_A_TIME_S for k in kept):
-            kept.append(e)
-    kept.sort(key=lambda e: (e.t, e.person))
-    return [
-        Hit(e.t, e.person, e.reach, tuple((p[0], p[1], p[2]) for p in e.track), e.size)
-        for e in kept
-    ]
+    return [tr for tr in tracks(seen, width, height) if _inside(tr, width, height)]
+
+
+def _median(xs: list[float]) -> float:
+    """The middle value (of an even count, the mean of the middle two), as ball.js has it."""
+    v = sorted(xs)
+    m = len(v) // 2
+    return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+
+
+def _slope(ts: list[float], ys: list[float]) -> float:
+    """The least-squares line's slope, in the same order of arithmetic as ball.js."""
+    n = len(ts)
+    mt = 0.0
+    my = 0.0
+    for t, y in zip(ts, ys, strict=True):  # not sum(): it compensates, ball.js does not
+        mt += t
+        my += y
+    mt /= n
+    my /= n
+    num = 0.0
+    den = 0.0
+    for t, y in zip(ts, ys, strict=True):
+        num += (t - mt) * (y - my)
+        den += (t - mt) * (t - mt)
+    return num / den if den > 0 else 0.0
 
 
 def _inside(track: list[Point], width: int, height: int) -> bool:

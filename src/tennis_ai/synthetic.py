@@ -298,6 +298,7 @@ def make_ball_frames(
     leave_torso_per_s: float = 12.0,
     tossed: list[float] = (),
     bounced: list[float] = (),
+    away: list[float] = (),
 ) -> list[BallFrame]:
     """Ball candidates as ball.BallFinder reports them, about fps frames a second.
 
@@ -305,7 +306,8 @@ def make_ball_frames(
     toss, a torso length above the right wrist) and leaves it, up and to the
     side; still holds (x, y) pixels of ball-like things that do not move. At
     each time in tossed the ball is sent straight up from the left hand, and
-    in bounced straight down from it.
+    in bounced straight down from it; at each time in away it leaves the
+    right hand slowly, mostly upwards, for 0.4 s: hit away from the camera.
     """
     from .ball import BallFrame, Blob
 
@@ -337,5 +339,11 @@ def make_ball_frames(
                 kp, torso = body(c)
                 x, y = kp[LANDMARKS["left_wrist"]]
                 blobs.append(Blob(float(x), float(y + sign * 8.0 * torso * dt), 40.0, 3.0))
+        for c in away:
+            dt = t - c
+            if 0 <= dt <= 0.4:
+                kp, torso = body(c)
+                x, y = kp[LANDMARKS["right_wrist"]] + (torso * dt, -0.5 * torso - 3 * torso * dt)
+                blobs.append(Blob(float(x), float(y), 40.0, 3.0))
         out.append(BallFrame(t, tuple(sorted(blobs, key=lambda b: (b.y, b.x)))))
     return out

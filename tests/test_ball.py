@@ -218,9 +218,95 @@ def test_shots_are_counted_from_the_ball():
     assert [s.time_s for s in result.shots] == pytest.approx(hit, abs=0.25)
     assert all(s.ball_seen for s in result.shots)
     check = {"hits": len(hit), "swings": len(contacts), "with_swing": 1.0, "used": True}
-    assert result.ball == check
+    assert {k: result.ball[k] for k in check} == check
     want = [s.label() for s in analyze(seq, AnalysisConfig()).shots[2:]]
     assert [s.label() for s in result.shots] == want
+    # The ball comes down to the racket before each hit (from the toss, 0.3 s):
+    # where it is seen long enough, between two hits at most RALLY_S apart,
+    # someone sent it back.
+    back = result.ball["back"]
+    assert len(back) >= 3
+    for t in back:
+        b = min(h for h in hit if h > t)
+        a = max(h for h in hit if h < t)
+        assert 0.2 <= b - t <= 0.35 and b - a <= ball.RALLY_S
+
+
+def test_a_swing_whose_ball_is_seen_leaving_is_a_shot():
+    """The ball hit away from the camera leaves the hand too slowly to be a
+    hit; seen going away from the player swinging then, it still counts."""
+    seq = standing()
+    frames = blobs_on(sent_away(seq, 1.5, 2.5, -1.0))
+    assert ball.hits(frames, [seq]) == []
+    rally = ball.Rally(frames, [seq])
+    track = rally.sent(0, 1.5)
+    assert track is not None and 1.5 <= track[0][0] <= 1.5 + ball.SENT_FROM_S[1]
+    assert rally.going(track, 0) >= ball.AWAY_SPEED
+    assert rally.sent(0, 2.5) is None  # it left long before
+    assert ball.Rally(blobs_on(lambda t: None), [seq]).sent(0, 1.5) is None
+    unlikely = [
+        ball.BallFrame(f.t, tuple(ball.Blob(b.x, b.y, b.area, -1.5) for b in f.blobs))
+        for f in frames
+    ]
+    assert ball.Rally(unlikely, [seq]).sent(0, 1.5) is None
+    # In a rally: the second swing's ball, seen only leaving slowly.
+    seq, contacts = _rally()
+    hit = contacts[2:]
+    seq.balls = make_ball_frames(seq, hit, away=contacts[1:2])
+    result = analyze_people([seq])[0]
+    assert result.ball["hits"] == len(hit)
+    assert [s.time_s for s in result.shots] == pytest.approx(contacts[1:], abs=0.25)
+    assert all(s.ball_seen for s in result.shots)
+
+
+def test_the_ball_coming_back_is_the_opponents_shot():
+    """Hit at 0.5 s and 3 s; at 2 s it comes back from far away."""
+    seq = standing()
+    hand, L = wrist(seq), torso(seq)
+    first, then = sent_away(seq, 0.5), sent_away(seq, 3.0)
+
+    def rally(seen_for: float = 0.4, speed: float = 12.0, start=(6.0, -2.0)):
+        """The ball seen from 2 s for seen_for, from start (torso lengths from
+        the hand) towards the hand at speed."""
+        p0 = hand + np.array(start) * L
+        toward = (hand - p0) / np.linalg.norm(hand - p0)
+
+        def path(t):
+            if 2.0 <= t <= 2.0 + seen_for:
+                return tuple(p0 + speed * L * (t - 2.0) * toward)
+            return first(t) or then(t)
+
+        return ball.Rally(blobs_on(path), [seq])
+
+    r = rally()
+    side = [h.t for h in r.hits()]
+    assert side == pytest.approx([0.5, 3.0], abs=0.1)
+    assert r.came_back(0, side, []) == pytest.approx([2.0])
+    assert r.came_back(0, side, [2.2]) == []  # someone followed sent it back
+    assert r.came_back(0, [-1.5, 3.0], []) == []  # too long between: not one rally
+    assert r.came_back(0, [1.8, 3.0], []) == []  # too soon after the hit
+    assert r.came_back(0, [3.0], []) == [] and r.came_back(0, [], []) == []
+    # Seen too briefly, coming too slowly, or going away: not coming back.
+    for other in (rally(seen_for=0.2), rally(speed=2.0), rally(speed=-8.0, start=(-1.5, -0.5))):
+        assert len(other.paths) == 3 and other.came_back(0, side, []) == []
+
+
+def test_who_is_on_whose_side():
+    """The one who hit the ball most, and who sent it away from them, are on one
+    side; the others on the other (pipeline.came_back)."""
+    from tennis_ai.pipeline import came_back
+
+    class Rally:
+        def going(self, track, p):
+            return track  # how fast the ball went away from p
+
+        def came_back(self, p, side, other):
+            return p, side, other
+
+    counted = [(1.0, 0, None), (2.0, 1, 3.0), (3.0, 0, None), (4.0, 1, -1.0), (5.0, 2, None)]
+    assert came_back(Rally(), counted) == (0, [1.0, 2.0, 3.0], [4.0, 5.0])
+    assert came_back(Rally(), [(1.0, 1, None), (2.0, 0, 5.0)]) == (0, [2.0], [1.0])
+    assert came_back(Rally(), []) == []
 
 
 def test_a_hit_without_a_swing_is_a_shot_too():

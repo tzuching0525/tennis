@@ -137,6 +137,12 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         check = results[0].ball
         if check["used"]:
             print(f"球：看到球被打出去 {check['hits']} 次，擊球數從球算")
+            if check.get("back"):
+                times = "、".join(f"{t:.1f}s" for t in check["back"])
+                print(
+                    f"對面：{len(check['back'])} 拍（{times}），對面的人太小或沒拍到，"
+                    "從球被打回來推算（只有拍數）"
+                )
         elif check["hits"] and check["with_swing"] < cfg.ball_min_with_swing:
             print("球：看到的球大多不是球員打出去的（可能是旁邊球場的球），只用動作判斷")
         else:

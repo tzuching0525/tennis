@@ -237,7 +237,10 @@ def analyze_people(
     cfg.ball_swing_s), or when the ball looks next to them
     (cfg.ball_alone_size). The ball is used when its hits are at least
     cfg.ball_min_seen of the swings the motion found, and at least
-    cfg.ball_min_with_swing of them came with a swing.
+    cfg.ball_min_with_swing of them came with a swing. A swing that gave no hit
+    still counts when the ball was seen sent away from the swinger's hand then
+    (ball.Rally.sent). The opponent nobody followed is seen in the ball coming
+    back: the times are in .ball["back"] (ball.Rally.came_back).
     """
     cfg = cfg or AnalysisConfig()
     by_motion = [analyze(seq, cfg, impacts) for seq in people]
@@ -245,7 +248,8 @@ def analyze_people(
     if frames is None or not cfg.use_ball:
         return _one_hit(by_motion, cfg)
     mine = [[s.time_s for s in a.shots] for a in by_motion]
-    found, with_swing = counted_hits(ball.hits(frames, people), mine, cfg)
+    rally = ball.Rally(frames, people)
+    found, with_swing = counted_hits(rally.hits(), mine, cfg)
     swings = len(_together([t for m in mine for t in m], ball.ONE_AT_A_TIME_S))
     used = (
         bool(found)
@@ -255,10 +259,39 @@ def analyze_people(
     check = {"hits": len(found), "swings": swings, "with_swing": round(with_swing, 2), "used": used}
     if not used:
         return [replace(a, ball=check) for a in _one_hit(by_motion, cfg)]
+    # (time, person, the ball's track after) of every hit counted
+    counted = [(h.t, h.person, h.track) for h in found]
+    for k, times in enumerate(mine):
+        for t in times:
+            if any(h.person == k and abs(h.t - t) <= cfg.ball_swing_s for h in found):
+                continue
+            if any(abs(c[0] - t) <= ball.ONE_AT_A_TIME_S for c in counted):
+                continue
+            track = rally.sent(k, t)
+            if track is not None:
+                counted.append((t, k, track))
+    counted.sort(key=lambda c: (c[0], c[1]))
+    check["back"] = came_back(rally, counted)
     return [
-        replace(analyze(seq, cfg, impacts, [h.t for h in found if h.person == k]), ball=check)
+        replace(analyze(seq, cfg, impacts, [t for t, p, _ in counted if p == k]), ball=check)
         for k, seq in enumerate(people)
     ]
+
+
+def came_back(rally: ball.Rally, counted: list[tuple[float, int, tuple]]) -> list[float]:
+    """When someone not followed sent the ball back: to the
+    person who hit it most, whose side is theirs and everyone whose ball went
+    away from them too; the others are on the other side."""
+    if not counted:
+        return []
+    people = sorted({p for _, p, _ in counted})
+    main = max(people, key=lambda p: (sum(q == p for _, q, _ in counted), -p))
+    side: list[float] = []
+    other: list[float] = []
+    for t, p, track in counted:
+        v = None if p == main else rally.going(track, main)
+        (side if p == main or (v is not None and v >= ball.AWAY_SPEED) else other).append(t)
+    return rally.came_back(main, side, other)
 
 
 def counted_hits(

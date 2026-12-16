@@ -11,7 +11,7 @@
 // the origin, axes as the camera's (x right, y down, z away from the camera).
 
 import { MODEL } from './learned-model.js';
-import { hits as ballHits, ONE_AT_A_TIME_S } from './ball.js';
+import { AWAY_SPEED, ONE_AT_A_TIME_S, Rally } from './ball.js';
 import { atContact, soundDelay } from './sound.js';
 
 export const LANDMARKS = {
@@ -1125,16 +1125,48 @@ export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
   const byMotion = people.map((seq) => analyze(seq, cfg, { ...rest, hits: null }));
   if (!balls || !cfg.use_ball) return { results: oneHit(byMotion, cfg), hits: null };
   const mine = byMotion.map((r) => r.shots.map((s) => s.time_s));
-  const { hits: found, withSwing } = countedHits(ballHits(balls, people), mine, cfg);
+  const rally = new Rally(balls, people);
+  const { hits: found, withSwing } = countedHits(rally.hits(), mine, cfg);
   const swings = together(mine.flat(), ONE_AT_A_TIME_S).length;
   const used = found.length > 0 && found.length >= cfg.ball_min_seen * swings && withSwing >= cfg.ball_min_with_swing;
   const check = { hits: found.length, swings, with_swing: pyRound(withSwing * 100) / 100, used };
   if (!used) return { results: oneHit(byMotion, cfg).map((r) => ({ ...r, ball: check })), hits: found };
+  // [time, person, the ball's track after] of every hit counted
+  const counted = found.map((h) => [h.t, h.person, h.track]);
+  mine.forEach((times, k) => {
+    for (const t of times) {
+      if (found.some((h) => h.person === k && Math.abs(h.t - t) <= cfg.ball_swing_s)) continue;
+      if (counted.some((c) => Math.abs(c[0] - t) <= ONE_AT_A_TIME_S)) continue;
+      const track = rally.sent(k, t);
+      if (track !== null) counted.push([t, k, track]);
+    }
+  });
+  counted.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  check.back = cameBack(rally, counted);
   const results = people.map((seq, k) => ({
-    ...analyze(seq, cfg, { ...rest, hits: found.filter((h) => h.person === k).map((h) => h.t) }),
+    ...analyze(seq, cfg, { ...rest, hits: counted.filter((c) => c[1] === k).map((c) => c[0]) }),
     ball: check,
   }));
   return { results, hits: found };
+}
+
+// pipeline.came_back: when someone not followed sent the ball back, to the
+// person who hit it most, whose side is theirs and everyone whose ball went
+// away from them too; the others are on the other side.
+function cameBack(rally, counted) {
+  if (!counted.length) return [];
+  const people = [...new Set(counted.map((c) => c[1]))].sort((a, b) => a - b);
+  let main = people[0]; let most = -1;
+  for (const p of people) {
+    const n = counted.filter((c) => c[1] === p).length;
+    if (n > most) { main = p; most = n; }
+  }
+  const side = []; const other = [];
+  for (const [t, p, track] of counted) {
+    const v = p === main ? null : rally.going(track, main);
+    (p === main || (v !== null && v >= AWAY_SPEED) ? side : other).push(t);
+  }
+  return rally.cameBack(main, side, other);
 }
 
 // pipeline.counted_hits: the hits that count (with a swing of the hitter

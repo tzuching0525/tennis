@@ -10,7 +10,7 @@
 <pre id="report">running</pre>
 <script type="module">
 import { JOINT_NAMES, DEFAULT_CONFIG, analyze, analyzePeople, resample } from '../core/analysis.js';
-import { PeopleTracker, cropAround, peopleOnCourt, searchTiles } from '../core/pose-engine.js';
+import { PeopleTracker, cropAround, joinedPeople, peopleOnCourt, searchTiles } from '../core/pose-engine.js';
 import { oneHitAtATime } from '../core/analysis.js';
 import { Match } from '../core/scoring.js';
 import { atContact, findImpacts, soundDelay, videoImpacts } from '../core/sound.js';
@@ -145,6 +145,15 @@ function checkOnCourt(cases) {
   const failures = [];
   cases.forEach((c, i) => {
     const got = peopleOnCourt(c.people.map((q) => ({ number: q.number, frames: q.sizes.length, sizes: q.sizes })), c.dt);
+    if (!same(got, c.expected)) failures.push({ i, got, want: c.expected });
+  });
+  return failures;
+}
+
+function checkJoined(cases) {
+  const failures = [];
+  cases.forEach((c, i) => {
+    const got = [...joinedPeople(c.people)].sort((a, b) => a[0] - b[0]);
     if (!same(got, c.expected)) failures.push({ i, got, want: c.expected });
   });
   return failures;
@@ -301,13 +310,15 @@ async function main() {
     report.pictureFailures = checkPictures(data.pictures || []).slice(0, 10);
     report.ballPeople = (data.ball_people || []).length;
     report.ballPeopleFailures = checkBallPeople(data.ball_people || []).slice(0, 10);
-    const people = data.people || { trackers: [], on_court: [], one_hit: [] };
+    const people = data.people || { trackers: [], on_court: [], one_hit: [], joined: [] };
     report.trackers = people.trackers.length;
     report.trackerFailures = checkTrackers(people.trackers).slice(0, 10);
     report.onCourt = people.on_court.length;
     report.onCourtFailures = checkOnCourt(people.on_court).slice(0, 10);
     report.oneHit = people.one_hit.length;
     report.oneHitFailures = checkOneHit(people.one_hit).slice(0, 10);
+    report.joined = (people.joined || []).length;
+    report.joinedFailures = checkJoined(people.joined || []).slice(0, 10);
   }
   document.getElementById('report').textContent = JSON.stringify(report);
   document.title = 'done';

@@ -561,7 +561,27 @@ def _people_cases() -> dict:
                 ],
             }
         )
-    return _clean({"trackers": trackers, "on_court": on_court, "one_hit": one_hit})
+    joined = []
+    for _ in range(30):
+        people = []
+        for n in rng.permutation(6)[: rng.integers(0, 7)] + 1:
+            t0, frames = float(rng.uniform(0, 6)), int(rng.integers(0, 40))
+            x, y, size = rng.uniform(100, 1100), rng.uniform(100, 600), rng.uniform(10, 60)
+            vx = rng.uniform(-100, 100)
+            seen = [
+                (t0 + k / 30, float(x + vx * k / 30), float(y), float(size * rng.uniform(0.8, 1.2)))
+                for k in range(frames)
+            ]
+            people.append((int(n), seen))
+        joined.append(
+            {
+                "people": [{"number": n, "seen": [list(s) for s in seen]} for n, seen in people],
+                "expected": sorted([a, b] for a, b in video._joined(people).items()),
+            }
+        )
+    return _clean(
+        {"trackers": trackers, "on_court": on_court, "one_hit": one_hit, "joined": joined}
+    )
 
 
 def test_the_tracker_follows_everyone_in_the_scene():
@@ -610,6 +630,8 @@ def _ball_people_cases() -> list[dict]:
         server, serves, tossed=[t - 0.8 for t in serves], bounced=[t - 2.5 for t in serves]
     )
     gaps = [f for k, f in enumerate(both) if k % 4 != 2]  # a busy phone
+    # The second swing's ball seen only leaving slowly (hit away from the camera).
+    away = make_ball_frames(near, a[2:], away=a[1:2])
     # Balls of another court passing the near player between the swings: far
     # away (a few pixels), or most of the hits.
     between = [(x + y) / 2 for x, y in zip(a, a[1:], strict=False)]
@@ -631,6 +653,7 @@ def _ball_people_cases() -> list[dict]:
         people_case("two-people-off", [near, far], AnalysisConfig(use_ball=False), both),
         people_case("two-people-no-balls", [near, far], cfg, None),
         people_case("serve-practice", [server], cfg, practice),
+        people_case("hit-away", [near], cfg, away),
     ]
 
 
@@ -834,10 +857,13 @@ def test_phone_matches_python(tmp_path):
     assert report["trackers"] == 2 and report["trackerFailures"] == []
     assert report["onCourt"] == 20 and report["onCourtFailures"] == []
     assert report["oneHit"] == 20 and report["oneHitFailures"] == []
+    assert report["joined"] == 30 and report["joinedFailures"] == []
     # The checks are not trivial: people left out, swings dropped.
     assert any(len(c["expected"]) < len(c["people"]) for c in people["on_court"])
     dropped = [sum(map(len, c["shots"])) - sum(map(len, c["expected"])) for c in people["one_hit"]]
     assert any(dropped) and not all(dropped)
+    joins = [len(c["expected"]) for c in people["joined"]]
+    assert any(joins) and not all(joins)
     # The pictures: the yellow ball and the far white one found in every frame
     # that has frames to compare with, the yellow one a likely ball.
     for pic in pictures:
@@ -862,6 +888,16 @@ def test_phone_matches_python(tmp_path):
     assert not mostly["used"] and mostly["with_swing"] < 0.15 and mostly["hits"] > 3
     two = next(c for c in ball_people if c["name"] == "two-people")
     assert {h["person"] for h in two["expected"]["hits"]} == {0, 1}
+    away = next(c for c in ball_people if c["name"] == "hit-away")
+    assert (
+        len(away["expected"]["people"][0]["shots"])
+        == away["expected"]["people"][0]["ball"]["hits"] + 1
+    )
+    assert any(
+        c["expected"]["people"][0]["ball"].get("back")
+        for c in ball_people
+        if c["expected"]["people"][0]["ball"]
+    )
     serves = next(c for c in ball_people if c["name"] == "serve-practice")
     assert [s["stroke"] for s in serves["expected"]["people"][0]["shots"]] == ["serve"] * 3
     flags = [s["ball_seen"] for c in cases for s in c["expected"]["shots"]]

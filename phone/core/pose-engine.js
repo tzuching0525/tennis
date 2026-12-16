@@ -100,6 +100,47 @@ export function peopleOnCourt(people, dt) {
     .sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([number]) => number);
 }
 
+// video._joined: the numbers of people the tracker lost and then took for
+// someone new: Map later number -> the earlier one's. people: [{ number,
+// seen: [[t, torso centre x, y, torso length]] in time order }] of everyone
+// it counted. The two were never seen together, the later one was first found
+// within JOIN_S of the earlier one's last time, where they could have run to,
+// about their size.
+export const JOIN_S = REFIND_S;
+export const JOIN_FRAMES = 15;
+
+export function joinedPeople(people) {
+  const middle = (xs) => xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+  const joined = new Map();
+  const groups = []; // [number, last t, x, y, torso lengths]
+  const order = people.filter((q) => q.seen.length)
+    .sort((a, b) => a.seen[0][0] - b.seen[0][0] || a.number - b.number);
+  for (const { number, seen } of order) {
+    const [t, x, y] = seen[0];
+    const head = Math.max(middle(seen.slice(0, JOIN_FRAMES).map((s) => s[3])), 1);
+    let best = null;
+    for (const g of groups) {
+      const gap = t - g[1];
+      if (gap <= 0 || gap > JOIN_S) continue;
+      const tail = Math.max(middle(g[4].slice(-JOIN_FRAMES)), 1);
+      const d = Math.hypot(x - g[2], y - g[3]);
+      if (!(1 / MAX_GROWTH <= head / tail && head / tail <= MAX_GROWTH)) continue;
+      if (d > (MAX_JUMP + RUN_SPEED * gap) * tail) continue;
+      if (best === null || d < best[0]) best = [d, g];
+    }
+    const last = seen[seen.length - 1];
+    if (best === null) {
+      groups.push([number, last[0], last[1], last[2], seen.map((s) => s[3])]);
+      continue;
+    }
+    const g = best[1];
+    joined.set(number, g[0]);
+    g[1] = last[0]; g[2] = last[1]; g[3] = last[2];
+    g[4].push(...seen.map((s) => s[3]));
+  }
+  return joined;
+}
+
 // The same arithmetic, in the same order, as video.py.
 export function torsoSize(p) {
   const dx = (p[22] + p[24]) / 2 - (p[46] + p[48]) / 2; // shoulders 11, 12; hips 23, 24
@@ -107,7 +148,7 @@ export function torsoSize(p) {
   return Math.sqrt(dx * dx + dy * dy);
 }
 
-function torsoCentre(p) {
+export function torsoCentre(p) {
   return [(p[22] + p[24] + p[46] + p[48]) / 4, (p[23] + p[25] + p[47] + p[49]) / 4];
 }
 

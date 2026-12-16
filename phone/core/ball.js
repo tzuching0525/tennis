@@ -45,6 +45,14 @@ export const ONE_AT_A_TIME_S = 0.35;
 const TOSS_S = 1.6;
 const TOSS_SLANT = 0.35;
 const POSE_WITHIN_S = 0.2;
+export const AWAY_SPEED = 2.0;
+const SENT_SCORE = -1.0;
+const SENT_FROM_S = [-0.3, 0.5];
+const BACK_SCORE = -3.0;
+const BACK_POINTS = 8;
+const BACK_TRAVEL = 1.0;
+const COME_BACK_S = 0.3;
+const RALLY_S = 4.0;
 
 const LIMB_RADIUS = 0.2;
 const HEAD_RADIUS = 0.45;
@@ -597,23 +605,118 @@ function smooth(head) {
 // pose sequences as filmed), in time order: [{ t, person, reach, track:
 // [[t, x, y]], size }] (size: the ball's pixels over the torso length squared).
 export function hits(frames, people) {
-  if (!people.length || !frames.length) return [];
-  const poses = new Poses(people);
-  let events = [];
-  for (const tr of paths(frames, people, poses)) {
-    const e = leaving(tr, poses);
-    if (e !== null) events.push(e);
+  return new Rally(frames, people).hits();
+}
+
+// ball.Rally: the ball's paths among the people on court, who hit it, and
+// when it came back from someone not followed.
+export class Rally {
+  constructor(frames, people) {
+    this.people = people;
+    this.poses = new Poses(people);
+    this.paths = people.length ? paths(frames, people, this.poses) : [];
   }
-  events.sort((a, b) => a.t - b.t || a.person - b.person);
-  events = notTosses(notDown(onePerPerson(events)));
-  const kept = [];
-  for (const e of [...events].sort((a, b) => a.reach - b.reach)) {
-    if (!kept.some((k) => Math.abs(e.t - k.t) <= ONE_AT_A_TIME_S)) kept.push(e);
+
+  hits() {
+    let events = [];
+    for (const tr of this.paths) {
+      const e = leaving(tr, this.poses);
+      if (e !== null) events.push(e);
+    }
+    events.sort((a, b) => a.t - b.t || a.person - b.person);
+    events = notTosses(notDown(onePerPerson(events)));
+    const kept = [];
+    for (const e of [...events].sort((a, b) => a.reach - b.reach)) {
+      if (!kept.some((k) => Math.abs(e.t - k.t) <= ONE_AT_A_TIME_S)) kept.push(e);
+    }
+    kept.sort((a, b) => a.t - b.t || a.person - b.person);
+    return kept.map((e) => ({
+      t: e.t, person: e.person, reach: e.reach, track: e.track.map((p) => [p[0], p[1], p[2]]), size: e.size,
+    }));
   }
-  kept.sort((a, b) => a.t - b.t || a.person - b.person);
-  return kept.map((e) => ({
-    t: e.t, person: e.person, reach: e.reach, track: e.track.map((p) => [p[0], p[1], p[2]]), size: e.size,
-  }));
+
+  // How fast the ball gets farther from person p's hips along the track
+  // (torso lengths a second, negative: nearer), null when p is seen at too few
+  // of its points.
+  going(track, p) {
+    const seen = this.seen(track, p);
+    return seen.length >= 4 ? slope(seen.map((s) => s[0]), seen.map((s) => s[1])) : null;
+  }
+
+  // [t, torso lengths from person p's hips, their torso length] along the
+  // track, where p is seen.
+  seen(track, p) {
+    const out = [];
+    for (const q of track) {
+      const a = this.poses.at(p, q[0]);
+      if (a === null) continue;
+      const kp = a[0]; const torso = torsoOf(kp);
+      const hx = (kp[46] + kp[48]) / 2; const hy = (kp[47] + kp[49]) / 2;
+      out.push([q[0], Math.hypot(q[1] - hx, q[2] - hy) / torso, torso]);
+    }
+    return out;
+  }
+
+  // Whether the track is the ball coming back to person p: likely the ball,
+  // long enough, moving, and getting nearer to them fast enough.
+  coming(track, p) {
+    if (track.length < BACK_POINTS || median(track.map((q) => q[3])) < BACK_SCORE) return false;
+    const seen = this.seen(track, p);
+    if (seen.length < 4) return false;
+    const last = track[track.length - 1];
+    const moved = Math.hypot(last[1] - track[0][1], last[2] - track[0][2]);
+    if (moved < BACK_TRAVEL * median(seen.map((s) => s[2]))) return false;
+    return slope(seen.map((s) => s[0]), seen.map((s) => s[1])) <= -AWAY_SPEED;
+  }
+
+  // The ball sent away by person p swinging at t, when the swing gave no hit:
+  // a likely track of it that starts by their hand about then and goes away
+  // from them (the first, null if there is none).
+  sent(p, t) {
+    for (const tr of this.paths) {
+      const [t0, x0, y0] = tr[0];
+      if (!(t + SENT_FROM_S[0] <= t0 && t0 <= t + SENT_FROM_S[1])) continue;
+      if (median(tr.map((q) => q[3])) < SENT_SCORE) continue;
+      const h = this.poses.hand(p, t0, x0, y0);
+      if (h === null || h[0] > REACH) continue;
+      const v = this.going(tr, p);
+      if (v !== null && v >= AWAY_SPEED) return tr;
+    }
+    return null;
+  }
+
+  // When someone not followed sent the ball back to person p's side: side are
+  // the times p's side hit it, other those someone followed on the other side
+  // did. Between two hits of p's side at most RALLY_S apart the ball went over
+  // and back once: when no one followed hit it then and a track of it is seen
+  // coming back to p (from COME_BACK_S after the first), the start of the
+  // first such track.
+  cameBack(p, side, other) {
+    const sorted = [...side].sort((a, b) => a - b);
+    const back = this.paths.filter((tr) => this.coming(tr, p)).map((tr) => tr[0][0]).sort((a, b) => a - b);
+    const out = [];
+    for (let k = 0; k + 1 < sorted.length; k++) {
+      const a = sorted[k]; const b = sorted[k + 1];
+      if (b - a > RALLY_S || other.some((t) => a < t && t < b)) continue;
+      const first = back.find((t) => a + COME_BACK_S <= t && t < b);
+      if (first !== undefined) out.push(first);
+    }
+    return out;
+  }
+}
+
+// ball._slope: the least-squares line's slope.
+function slope(ts, ys) {
+  const n = ts.length;
+  let mt = 0; let my = 0;
+  for (let k = 0; k < n; k++) { mt += ts[k]; my += ys[k]; }
+  mt /= n; my /= n;
+  let num = 0; let den = 0;
+  for (let k = 0; k < n; k++) {
+    num += (ts[k] - mt) * (ys[k] - my);
+    den += (ts[k] - mt) * (ts[k] - mt);
+  }
+  return den > 0 ? num / den : 0;
 }
 
 // The tracks hits looks at: of the candidates not on anyone's body, those
