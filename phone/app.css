@@ -104,20 +104,48 @@ button.big { font-size: 1.1rem; padding: 14px 22px; flex: 1; }
   object-fit: contain;
 }
 .stage canvas { pointer-events: none; }
-.banner {
+/* The info panel over the video: the last shot and the counts so far. */
+.hud {
   position: absolute;
-  left: 50%;
-  top: 10px;
-  transform: translateX(-50%);
-  background: rgba(20, 83, 45, 0.92);
+  left: 8px;
+  top: 8px;
+  max-width: min(64%, 400px);
+  background: rgba(8, 18, 12, 0.74);
   color: #fff;
-  font-weight: 700;
-  font-size: clamp(1.1rem, 4.5vw, 2rem);
-  padding: 4px 16px;
   border-radius: 12px;
-  white-space: nowrap;
+  padding: 6px 10px 7px;
+  font-size: clamp(0.7rem, 2.3vw, 0.95rem);
+  line-height: 1.35;
+  pointer-events: none;
 }
-.banner small { font-weight: 500; font-size: 0.7em; margin-left: 8px; color: var(--ball); }
+.hud .shot { font-weight: 700; font-size: 1.45em; line-height: 1.2; transform-origin: left center; }
+.hud .who {
+  display: inline-block;
+  font-size: 0.6em;
+  color: #08120c;
+  border-radius: 6px;
+  padding: 1px 6px;
+  margin-right: 6px;
+  vertical-align: 0.2em;
+}
+.hud .facts { color: var(--ball); font-weight: 600; }
+.hud .counts { color: #d9e2dc; }
+.hud.fresh .shot { animation: hud-flash 1.4s ease-out; }
+@keyframes hud-flash {
+  0% { color: var(--ball); transform: scale(1.08); }
+  100% { color: #fff; transform: none; }
+}
+/* The court seen from above, with the players and the ball. */
+.stage canvas.minimap {
+  inset: auto;
+  top: 8px;
+  right: 8px;
+  height: min(calc(100% - 16px), 340px);
+  width: auto;
+  max-width: 34%;
+  aspect-ratio: 1 / 2;
+  border-radius: 10px;
+}
 .status-pill {
   position: absolute;
   left: 8px;

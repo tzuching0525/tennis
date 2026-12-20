@@ -36,6 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .court import DOUBLES_HALF_WIDTH, HALF_LENGTH, invert, project
 from .pose import NUM_LANDMARKS, PoseSequence
 
 ANALYSIS_FPS = 30.0  # frames looked at per second of video (at most)
@@ -923,6 +924,169 @@ def _not_down(events: list[_Event]) -> list[_Event]:
     """Without the ball sent straight down: bounced before a serve, dropped.
     (No hit in the evaluation videos went straight down.)"""
     return [e for e in events if not _upright(e, up=False)]
+
+
+# --- Bounces ----------------------------------------------------------------------
+#
+# The ball meets the ground where its path turns up sharply: falling before,
+# rising after (in the picture, on top of the ground's own steady motion). Seen
+# as a kink in a track, or one track ending and the next starting where the
+# two meet. With the court's homography the turn is in metres a second (by how
+# many pixels a metre across the court is there), and where it bounced on the
+# court is known: the bounce lies on the ground.
+
+BOUNCE_FIT_S = 0.2  # the path before and after a bounce: parabolas fitted over this long
+BOUNCE_POINTS = 4  # candidates, at least, each side
+BOUNCE_JOIN_S = 0.2  # a track ending this long before the next starts, at most
+BOUNCE_JOIN_M = 0.6  # where the two meet: this far apart across, at most (+ 3 px)
+MIN_TURN_MS = 2.5  # m/s: the ball's fall turned into a rise, by this much at least
+BOUNCE_CLEAR_S = 0.15  # not a bounce this near a hit (the racket turns it too)
+BOUNCE_MARGIN_M = 2.0  # on the court, or this near (a turn farther out: someone hitting it)
+SAME_BOUNCE_S = 0.3
+
+
+@dataclass(frozen=True)
+class Bounce:
+    t: float
+    x: float  # picture pixels
+    y: float
+    court: tuple[float, float]  # metres (court.py)
+    turn: float  # m/s
+
+
+def _fit(points: list[Point], t0: float, k: int, degree: int) -> list[float] | None:
+    """Least-squares polynomial (degree 1 or 2) of coordinate k against time
+    from t0: its coefficients, lowest first (None if they cannot be found)."""
+    m = degree + 1
+    a = [[0.0] * (m + 1) for _ in range(m)]
+    for p in points:
+        s = p[0] - t0
+        pw = [1.0, s, s * s][:m]
+        for i in range(m):
+            for j in range(m):
+                a[i][j] += pw[i] * pw[j]
+            a[i][m] += pw[i] * p[k]
+    for c in range(m):
+        piv = c
+        for r in range(c + 1, m):
+            if abs(a[r][c]) > abs(a[piv][c]):
+                piv = r
+        if abs(a[piv][c]) < 1e-12:
+            return None
+        a[c], a[piv] = a[piv], a[c]
+        for r in range(c + 1, m):
+            f = a[r][c] / a[c][c]
+            for j in range(c, m + 1):
+                a[r][j] -= f * a[c][j]
+    x = [0.0] * m
+    for r in range(m - 1, -1, -1):
+        v = a[r][m]
+        for j in range(r + 1, m):
+            v -= a[r][j] * x[j]
+        x[r] = v / a[r][r]
+    return x
+
+
+def _ground_scale(
+    G: list[float], H: list[float], x: float, y: float
+) -> tuple[tuple[float, float], float]:
+    """Where a picture point is on the ground (metres), and how many pixels a
+    metre across the court is there."""
+    gx, gy = project(G, x, y)
+    a = project(H, gx - 0.5, gy)
+    b = project(H, gx + 0.5, gy)
+    return (gx, gy), math.hypot(b[0] - a[0], b[1] - a[1])
+
+
+def _bounce_at(
+    before: list[Point], after: list[Point], t0: float, H, G, lo: float, hi: float, join: bool
+):
+    """The bounce where the path `before` turns into `after` (parabolas in time
+    fitted to each), if the two meet between lo and hi and it turns up enough
+    there."""
+    if len(before) < BOUNCE_POINTS or len(after) < BOUNCE_POINTS:
+        return None
+    fa, fb = _fit(before, t0, 2, 2), _fit(after, t0, 2, 2)
+    if fa is None or fb is None:
+        return None
+    qa, qb, qc = fb[2] - fa[2], fb[1] - fa[1], fb[0] - fa[0]
+    if abs(qa) < 1e-9:
+        if qb == 0:
+            return None
+        roots = [-qc / qb]
+    else:
+        disc = qb * qb - 4 * qa * qc
+        if disc < 0:
+            return None
+        r = math.sqrt(disc)
+        roots = [(-qb - r) / (2 * qa), (-qb + r) / (2 * qa)]
+    roots = [v for v in roots if lo - t0 <= v <= hi - t0]
+    if not roots:
+        return None
+    dt = min(roots, key=abs)
+    va, vb = fa[1] + 2 * fa[2] * dt, fb[1] + 2 * fb[2] * dt
+    if va <= vb:
+        return None
+    xa, xb = _fit(before, t0, 1, 1), _fit(after, t0, 1, 1)
+    if xa is None or xb is None:
+        return None
+    x_a, x_b = xa[0] + xa[1] * dt, xb[0] + xb[1] * dt
+    x, y = (x_a + x_b) / 2, fa[0] + fa[1] * dt + fa[2] * dt * dt
+    court, scale = _ground_scale(G, H, x, y)
+    if not scale > 0 or not math.isfinite(scale):
+        return None
+    if join and abs(x_a - x_b) > BOUNCE_JOIN_M * scale + 3:
+        return None
+    turn = (va - vb) / scale
+    if turn < MIN_TURN_MS:
+        return None
+    return Bounce(t0 + dt, x, y, court, turn)
+
+
+def bounces(tracks: list[list[Point]], H: list[float], hits: list[float]) -> list[Bounce]:
+    """Where and when the ball bounced on the court (H: the court's homography,
+    court metres to picture pixels, court.find_court), not near the times of
+    hits; in time order."""
+    G = invert(H)
+    found: list[Bounce] = []
+    # Kinks in a track.
+    for tr in tracks:
+        for i in range(len(tr)):
+            t = tr[i][0]
+            before = [p for p in tr if t - BOUNCE_FIT_S - 1e-9 <= p[0] <= t]
+            after = [p for p in tr if t <= p[0] <= t + BOUNCE_FIT_S + 1e-9]
+            lo = tr[max(0, i - 1)][0]
+            hi = tr[min(len(tr) - 1, i + 1)][0]
+            b = _bounce_at(before, after, t, H, G, lo, hi, False)
+            if b:
+                found.append(b)
+    # One track ending where the next starts.
+    for a in tracks:
+        for c in tracks:
+            gap = c[0][0] - a[-1][0]
+            if not 0 < gap <= BOUNCE_JOIN_S:
+                continue
+            end = a[-1][0]
+            before = [p for p in a if p[0] >= end - BOUNCE_FIT_S - 1e-9]
+            after = [p for p in c if p[0] <= c[0][0] + BOUNCE_FIT_S + 1e-9]
+            b = _bounce_at(before, after, end, H, G, end - 0.05, c[0][0] + 0.05, True)
+            if b:
+                found.append(b)
+    mx, my = DOUBLES_HALF_WIDTH + BOUNCE_MARGIN_M, HALF_LENGTH + BOUNCE_MARGIN_M
+    found = [
+        b
+        for b in found
+        if abs(b.court[0]) <= mx
+        and abs(b.court[1]) <= my
+        and all(abs(b.t - h) >= BOUNCE_CLEAR_S for h in hits)
+    ]
+    # One a moment: the sharpest turn.
+    found.sort(key=lambda b: (-b.turn, b.t))
+    kept: list[Bounce] = []
+    for b in found:
+        if all(abs(b.t - k.t) >= SAME_BOUNCE_S for k in kept):
+            kept.append(b)
+    return sorted(kept, key=lambda b: b.t)
 
 
 # --- Saving -----------------------------------------------------------------------

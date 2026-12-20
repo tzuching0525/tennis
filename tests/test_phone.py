@@ -26,8 +26,9 @@ import numpy as np
 import pytest
 from browser_page import page_result
 from test_ball import in_two_pieces, serving, sideways_toss, standing, toss_in_pieces
+from test_court import court_camera, court_picture, flight, not_a_court
 
-from tennis_ai import ball, learned, sound, video
+from tennis_ai import ball, court, learned, sound, video
 from tennis_ai.config import AnalysisConfig
 from tennis_ai.pipeline import (
     Analysis,
@@ -241,6 +242,9 @@ def run_parity(
     pictures: list[dict] | None = None,
     ball_people: list[dict] | None = None,
     people: dict | None = None,
+    videos: list[dict] | None = None,
+    courts: list[dict] | None = None,
+    bounces: list[dict] | None = None,
 ) -> dict:
     """Run phone/tests/parity.html on the cases; returns its report.
 
@@ -256,6 +260,9 @@ def run_parity(
         "pictures": pictures or [],
         "ball_people": ball_people or [],
         "people": people or {"trackers": [], "on_court": [], "one_hit": []},
+        "videos": videos or [],
+        "courts": courts or [],
+        "bounces": bounces or [],
     }
     fixtures.write_text(json.dumps(data), encoding="utf-8")
 
@@ -760,6 +767,59 @@ def _picture_cases() -> list[dict]:
     return _clean(out)
 
 
+def _court_cases() -> list[dict]:
+    """Courts found in drawn pictures (court.find_court), and a room with none."""
+    import base64
+
+    pictures = [
+        court_picture(1, 480, 270),
+        court_picture(4, 270, 480, back=4.0, height=4.0, aim=0.0, focal=0.8),
+        court_picture(5, 640, 360, side=2.0, focal=1.3, height=8.0),
+        not_a_court(2, 480, 270),
+    ]
+    out = []
+    for img in pictures:
+        h, w = img.shape[:2]
+        found = court.find_court(img)
+        out.append(
+            {
+                "width": w,
+                "height": h,
+                "picture": base64.b64encode(img.tobytes()).decode(),
+                "expected": found,
+            }
+        )
+    return _clean(out)
+
+
+def _bounce_cases() -> list[dict]:
+    """Bounces in drawn ball paths (ball.bounces): seen whole, in two pieces,
+    near a hit, too far out, and two shots one after the other."""
+    p, hom = court_camera(1280, 720)
+    path = flight(p, (1.0, -11.0, 1.0), (2.0, 8.0), 0.9)
+    back = flight(p, (-2.0, 12.5, 1.2), (-1.0, -5.0), 1.0, start=1.6)
+    far = flight(p, (1.0, -11.0, 1.0), (2.0, court.HALF_LENGTH + 3), 0.9)
+    out = []
+    for tracks, hits in (
+        ([path], []),
+        ([path[:26], path[29:]], []),
+        ([path], [0.95]),
+        ([far], []),
+        ([path, back], [0.0, 1.6]),
+        ([path[:25]], []),
+    ):
+        found = ball.bounces(tracks, hom, hits)
+        out.append(
+            {
+                "tracks": tracks,
+                "H": hom,
+                "hits": hits,
+                "expected": [[b.t, b.x, b.y, *b.court, b.turn] for b in found],
+            }
+        )
+    return _clean(out)
+
+
 def _sound_cases() -> list[dict]:
     """Soundtracks with what sound.py hears in them."""
     out = []
@@ -830,6 +890,80 @@ def _sound_files(workdir: Path) -> list[dict]:
     return out
 
 
+def _video_files(workdir: Path) -> list[dict]:
+    """Video files whose frames are known (a white square moving one way),
+    as a phone records them: H.264 with B-frames in MP4 and QuickTime, turned
+    (a phone held upright), and HEVC (decoded where the browser can)."""
+    if shutil.which("ffmpeg") is None:
+        return []
+    w, h, fps, n = 160, 96, 30, 24
+    frames = np.zeros((n, h, w, 3), np.uint8)
+    spots = []
+    for i in range(n):
+        x, y = 10 + 5 * i, 30 + i
+        frames[i, y : y + 8, x : x + 8] = 255
+        spots.append((x + 4.0, y + 4.0))
+    raw = workdir / "frames.rgb"
+    raw.write_bytes(frames.tobytes())
+    source = [
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{w}x{h}",
+        "-r",
+        str(fps),
+        "-i",
+        str(raw),
+    ]
+    h264 = ["-c:v", "libx264", "-crf", "8", "-bf", "2", "-g", "10", "-pix_fmt", "yuv420p"]
+    hevc = ["-c:v", "libx265", "-crf", "8", "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
+            "-x265-params", "log-level=error"]  # fmt: skip
+    # (name, encoder, counter-clockwise turn, the turn shown clockwise)
+    made = [("plain.mp4", h264, 0), ("plain.mov", h264, 0), ("upright.mov", h264, 90),
+            ("upside.mp4", h264, 180), ("left.mp4", h264, 270), ("hevc.mov", hevc, 90)]  # fmt: skip
+    out = []
+    for name, codec, ccw in made:
+        flat = workdir / f"flat-{name}"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *source, *codec, str(flat)], check=True)
+        path = workdir / name
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-display_rotation:v:0", str(ccw), "-i", str(flat),
+             "-c", "copy", str(path)],
+            check=True,
+        )  # fmt: skip
+        cw = (360 - ccw) % 360
+
+        def upright(x, y, cw=cw):
+            return {0: (x, y), 90: (h - y, x), 180: (w - x, h - y), 270: (y, w - x)}[cw]
+
+        width, height = (h, w) if cw in (90, 270) else (w, h)
+        out.append(
+            {
+                "url": f"/files/{name}",
+                "fps": fps,
+                "width": width,
+                "height": height,
+                "decodable": "hevc" not in name,
+                "frames": [{"t": i / fps, "spot": upright(*spots[i])} for i in range(n)],
+            }
+        )
+    return out
+
+
+@pytest.mark.skipif(find_browser() is None, reason="needs Edge or Chrome for headless JavaScript")
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg to make the videos")
+def test_phone_decodes_video_files(tmp_path):
+    videos = _video_files(tmp_path)
+    report = run_parity([], find_browser(), tmp_path, videos=videos)
+    assert "error" not in report, report.get("error")
+    assert report["videoFailures"] == [], report["videoFailures"]
+    assert len(report["videos"]) == len(videos)
+    assert all(r["decoded"] for r in report["videos"] if "hevc" not in r["url"])
+    assert {r["turn"] for r in report["videos"] if r["decoded"]} >= {0, 90, 180, 270}
+
+
 def _scoring_cases() -> list[dict]:
     rng = np.random.default_rng(11)
     formats = [
@@ -863,6 +997,8 @@ def test_phone_matches_python(tmp_path):
     pictures = _picture_cases()
     ball_people = _ball_people_cases()
     people = _people_cases()
+    courts = _court_cases()
+    bounces = _bounce_cases()
     report = run_parity(
         cases,
         find_browser(),
@@ -874,9 +1010,15 @@ def test_phone_matches_python(tmp_path):
         pictures,
         ball_people,
         people,
+        courts=courts,
+        bounces=bounces,
     )
     assert "error" not in report, report.get("error")
     assert report["cases"] == len(cases)
+    assert report["courts"] == len(courts) and report["courtFailures"] == []
+    assert [c["expected"]["found"] for c in courts] == [True, True, True, False]
+    assert report["bounces"] == len(bounces) and report["bounceFailures"] == []
+    assert [len(c["expected"]) for c in bounces] == [1, 1, 0, 0, 2, 0]
     assert report["failures"] == []
     assert report["resampleFailures"] == []
     assert report["crops"] == 40 and report["cropFailures"] == []

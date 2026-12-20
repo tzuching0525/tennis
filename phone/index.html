@@ -27,7 +27,8 @@
     <div class="stage" id="live-stage">
       <video id="camera" playsinline muted autoplay></video>
       <canvas id="live-overlay"></canvas>
-      <div class="banner" id="live-banner" hidden></div>
+      <div class="hud" id="live-hud" hidden></div>
+      <canvas class="minimap" id="live-court" hidden></canvas>
       <div class="status-pill" id="live-status"></div>
     </div>
     <div class="row">
@@ -52,13 +53,14 @@
     <div class="card" id="video-progress" hidden>
       <div id="video-progress-text">分析中…</div>
       <progress id="video-bar" max="1" value="0"></progress>
-      <p class="tip">分析時影片會以慢速播放，請停留在這個畫面。</p>
+      <p class="tip">分析時請停留在這個畫面。</p>
     </div>
     <div class="error" id="video-error" hidden></div>
     <div class="stage" id="video-stage" hidden>
       <video id="player" playsinline muted></video>
       <canvas id="video-overlay"></canvas>
-      <div class="banner" id="video-banner" hidden></div>
+      <div class="hud" id="video-hud" hidden></div>
+      <canvas class="minimap" id="video-court" hidden></canvas>
     </div>
     <div id="video-results" hidden>
       <div class="row">
@@ -88,6 +90,7 @@
       </div>
       <p class="tip" id="video-upload-status" hidden></p>
       <p class="tip">線和圓圈是 app 追蹤到的球最近半秒的軌跡（被誰打出去就是誰的顏色）；「看到球」表示那一拍是從球算的。
+        右上角的球場圖（看得到整個球場時才有）：實心圓點是球員現在的位置，空心圈是擊球的位置，虛線畫到球落地的地方（黃點）。
         分析資料只有骨架和可能是球的點的座標，沒有影像，可以用來找出判斷錯的原因：下載，或上傳到「設定」裡的 GitHub 儲存庫。
         改了判斷錯的拍之後再上傳一次，會蓋掉同一個檔案。</p>
     </div>

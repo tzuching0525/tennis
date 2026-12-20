@@ -8,6 +8,7 @@
 // height, joints: { name: { x, y } } }).
 
 import { NET } from './ball-net.js';
+import { DOUBLES_HALF_WIDTH, HALF_LENGTH, invert, project } from './court.js';
 
 export const ANALYSIS_FPS = 30;
 
@@ -867,4 +868,132 @@ function lastSeen(e, tracks, poses, before) {
 // Without the ball sent straight down: bounced before a serve, dropped.
 function notDown(events) {
   return events.filter((e) => !upright(e, false));
+}
+
+// --- Bounces ------------------------------------------------------------------------
+
+export const BOUNCE_FIT_S = 0.2;
+const BOUNCE_POINTS = 4;
+const BOUNCE_JOIN_S = 0.2;
+const BOUNCE_JOIN_M = 0.6;
+const MIN_TURN_MS = 2.5;
+const BOUNCE_CLEAR_S = 0.15;
+const BOUNCE_MARGIN_M = 2.0;
+const SAME_BOUNCE_S = 0.3;
+
+// ball._fit: least-squares polynomial (degree 1 or 2) of coordinate k
+// against time from t0: its coefficients, lowest first (null if they cannot
+// be found).
+function fit(points, t0, k, degree) {
+  const m = degree + 1;
+  const a = Array.from({ length: m }, () => new Array(m + 1).fill(0));
+  for (const p of points) {
+    const s = p[0] - t0;
+    const pw = [1, s, s * s].slice(0, m);
+    for (let i = 0; i < m; i++) {
+      for (let j = 0; j < m; j++) a[i][j] += pw[i] * pw[j];
+      a[i][m] += pw[i] * p[k];
+    }
+  }
+  for (let c = 0; c < m; c++) {
+    let piv = c;
+    for (let r = c + 1; r < m; r++) if (Math.abs(a[r][c]) > Math.abs(a[piv][c])) piv = r;
+    if (Math.abs(a[piv][c]) < 1e-12) return null;
+    [a[c], a[piv]] = [a[piv], a[c]];
+    for (let r = c + 1; r < m; r++) {
+      const f = a[r][c] / a[c][c];
+      for (let j = c; j <= m; j++) a[r][j] -= f * a[c][j];
+    }
+  }
+  const x = new Array(m).fill(0);
+  for (let r = m - 1; r >= 0; r--) {
+    let v = a[r][m];
+    for (let j = r + 1; j < m; j++) v -= a[r][j] * x[j];
+    x[r] = v / a[r][r];
+  }
+  return x;
+}
+
+// ball._ground_scale: where a picture point is on the ground (metres), and
+// how many pixels a metre across the court is there.
+function groundScale(G, H, x, y) {
+  const [gx, gy] = project(G, x, y);
+  const a = project(H, gx - 0.5, gy);
+  const b = project(H, gx + 0.5, gy);
+  return [[gx, gy], Math.hypot(b[0] - a[0], b[1] - a[1])];
+}
+
+// ball._bounce_at: the bounce where the path `before` turns into `after`
+// (parabolas in time fitted to each), if the two meet between lo and hi and
+// it turns up enough there.
+function bounceAt(before, after, t0, H, G, lo, hi, join) {
+  if (before.length < BOUNCE_POINTS || after.length < BOUNCE_POINTS) return null;
+  const fa = fit(before, t0, 2, 2); const fb = fit(after, t0, 2, 2);
+  if (!fa || !fb) return null;
+  const qa = fb[2] - fa[2]; const qb = fb[1] - fa[1]; const qc = fb[0] - fa[0];
+  let roots;
+  if (Math.abs(qa) < 1e-9) {
+    if (qb === 0) return null;
+    roots = [-qc / qb];
+  } else {
+    const disc = qb * qb - 4 * qa * qc;
+    if (disc < 0) return null;
+    const r = Math.sqrt(disc);
+    roots = [(-qb - r) / (2 * qa), (-qb + r) / (2 * qa)];
+  }
+  roots = roots.filter((v) => lo - t0 <= v && v <= hi - t0);
+  if (!roots.length) return null;
+  const dt = roots.reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a));
+  const va = fa[1] + 2 * fa[2] * dt; const vb = fb[1] + 2 * fb[2] * dt;
+  if (va <= vb) return null;
+  const xa = fit(before, t0, 1, 1); const xb = fit(after, t0, 1, 1);
+  if (!xa || !xb) return null;
+  const xA = xa[0] + xa[1] * dt; const xB = xb[0] + xb[1] * dt;
+  const x = (xA + xB) / 2; const y = fa[0] + fa[1] * dt + fa[2] * dt * dt;
+  const [court, scale] = groundScale(G, H, x, y);
+  if (!(scale > 0) || !Number.isFinite(scale)) return null;
+  if (join && Math.abs(xA - xB) > BOUNCE_JOIN_M * scale + 3) return null;
+  const turn = (va - vb) / scale;
+  if (turn < MIN_TURN_MS) return null;
+  return { t: t0 + dt, x, y, court, turn };
+}
+
+// ball.bounces: where and when the ball bounced on the court ({ t, x, y
+// (picture pixels), court: [x, y] (metres), turn (m/s) }; H: the court's
+// homography, court.js), not near the times of hits; in time order.
+export function bounces(tracks, H, hits) {
+  const G = invert(H);
+  let found = [];
+  // Kinks in a track.
+  for (const tr of tracks) {
+    for (let i = 0; i < tr.length; i++) {
+      const t = tr[i][0];
+      const before = tr.filter((p) => t - BOUNCE_FIT_S - 1e-9 <= p[0] && p[0] <= t);
+      const after = tr.filter((p) => t <= p[0] && p[0] <= t + BOUNCE_FIT_S + 1e-9);
+      const lo = tr[Math.max(0, i - 1)][0];
+      const hi = tr[Math.min(tr.length - 1, i + 1)][0];
+      const b = bounceAt(before, after, t, H, G, lo, hi, false);
+      if (b) found.push(b);
+    }
+  }
+  // One track ending where the next starts.
+  for (const a of tracks) {
+    for (const c of tracks) {
+      const gap = c[0][0] - a[a.length - 1][0];
+      if (!(gap > 0 && gap <= BOUNCE_JOIN_S)) continue;
+      const end = a[a.length - 1][0];
+      const before = a.filter((p) => p[0] >= end - BOUNCE_FIT_S - 1e-9);
+      const after = c.filter((p) => p[0] <= c[0][0] + BOUNCE_FIT_S + 1e-9);
+      const b = bounceAt(before, after, end, H, G, end - 0.05, c[0][0] + 0.05, true);
+      if (b) found.push(b);
+    }
+  }
+  const mx = DOUBLES_HALF_WIDTH + BOUNCE_MARGIN_M; const my = HALF_LENGTH + BOUNCE_MARGIN_M;
+  found = found.filter((b) => Math.abs(b.court[0]) <= mx && Math.abs(b.court[1]) <= my
+    && hits.every((h) => Math.abs(b.t - h) >= BOUNCE_CLEAR_S));
+  // One a moment: the sharpest turn.
+  found.sort((a, b) => b.turn - a.turn || a.t - b.t);
+  const kept = [];
+  for (const b of found) if (kept.every((k) => Math.abs(b.t - k.t) >= SAME_BOUNCE_S)) kept.push(b);
+  return kept.sort((a, b) => a.t - b.t);
 }

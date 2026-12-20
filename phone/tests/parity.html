@@ -14,7 +14,9 @@ import { PeopleTracker, cropAround, joinedPeople, peopleOnCourt, searchTiles } f
 import { oneHitAtATime } from '../core/analysis.js';
 import { Match } from '../core/scoring.js';
 import { atContact, findImpacts, soundDelay, videoImpacts } from '../core/sound.js';
-import { BallFinder, candidates as ballCandidates, hits as ballHits } from '../core/ball.js';
+import { BallFinder, bounces as ballBounces, candidates as ballCandidates, hits as ballHits } from '../core/ball.js';
+import { findCourt } from '../core/court.js';
+import { openFrames } from '../core/mp4.js';
 
 const TOL = 1e-6;
 const FEATURES = ['peak_speed', 'path_length', 'contact_height_max', 'path_angle_deg', 'y_end',
@@ -205,6 +207,39 @@ function checkPictures(cases) {
   return failures;
 }
 
+// Courts found in drawn pictures (court.js against court.py).
+function checkCourts(cases) {
+  const failures = [];
+  cases.forEach((c, i) => {
+    const got = findCourt(region(c.picture, c.width, c.height));
+    const want = c.expected;
+    const problems = [];
+    if (got.found !== want.found) problems.push(`found ${got.found}`);
+    if (got.tried !== want.tried) problems.push(`tried ${got.tried} != ${want.tried}`);
+    if (!close(got.score, want.score)) problems.push(`score ${got.score} != ${want.score}`);
+    if (!same(got.size, want.size)) problems.push(`size ${got.size}`);
+    if (!same(got.per, want.per)) problems.push(`per ${JSON.stringify(got.per)} != ${JSON.stringify(want.per)}`);
+    if (got.lines.length !== want.lines.length || got.lines.some((l, k) => l.some((v, j) => !close(v, want.lines[k][j])))) {
+      problems.push(`lines ${JSON.stringify(got.lines.slice(0, 3))} != ${JSON.stringify(want.lines.slice(0, 3))}`);
+    }
+    if (!got.H !== !want.H || (got.H && got.H.some((v, k) => !close(v, want.H[k])))) problems.push(`H ${got.H} != ${want.H}`);
+    if (problems.length) failures.push({ i, problems });
+  });
+  return failures;
+}
+
+// Bounces in drawn ball paths (ball.bounces).
+function checkBounces(cases) {
+  const failures = [];
+  cases.forEach((c, i) => {
+    const got = ballBounces(c.tracks, c.H, c.hits).map((b) => [b.t, b.x, b.y, ...b.court, b.turn]);
+    if (got.length !== c.expected.length || got.some((b, k) => b.some((v, j) => !close(v, c.expected[k][j])))) {
+      failures.push({ i, got, want: c.expected });
+    }
+  });
+  return failures;
+}
+
 // Several people and the ball: analyzePeople against analyze_people.
 function checkBallPeople(cases) {
   const failures = [];
@@ -259,6 +294,64 @@ async function checkFiles(files) {
     if (!ok) failures.push({ url: f.url, got: got && got.map((g) => g.t), want: f.impacts && f.impacts.map((g) => g.t) });
   }
   return failures;
+}
+
+// The centre of the bright pixels of a canvas (pixel centres), or null.
+function spotOf(canvas) {
+  const { width: w, height: h } = canvas;
+  const d = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+  let n = 0; let sx = 0; let sy = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (d[4 * (y * w + x)] > 128) { n++; sx += x + 0.5; sy += y + 0.5; }
+    }
+  }
+  return n ? [sx / n, sy / n] : null;
+}
+
+const far = (a, b) => !a || !b || Math.hypot(a[0] - b[0], a[1] - b[1]) > 1.5;
+
+// Frames decoded from a video file (core/mp4.js): every one, in time order,
+// upright, where the file has it; and as the <video> element shows the video
+// at those times. Files the browser cannot decode (v.decodable false) may be
+// left to the element (openFrames gives null).
+async function checkVideos(videos) {
+  const failures = [];
+  const results = [];
+  for (const v of videos) {
+    const blob = await (await fetch(v.url)).blob();
+    const file = new File([blob], v.url.split('/').pop(), { type: blob.type });
+    const el = document.createElement('video');
+    el.muted = true;
+    el.src = URL.createObjectURL(blob);
+    const shows = await new Promise((resolve) => { el.onloadedmetadata = () => resolve(true); el.onerror = () => resolve(false); });
+    if (!shows && v.decodable) failures.push({ url: v.url, shown: false });
+    const w = shows ? el.videoWidth : v.width; const h = shows ? el.videoHeight : v.height;
+    if (w !== v.width || h !== v.height) failures.push({ url: v.url, size: [w, h], want: [v.width, v.height] });
+    const reader = await openFrames(file, w, h);
+    results.push({ url: v.url, decoded: !!reader, codec: reader && reader.track.codec, turn: reader && reader.track.turn });
+    if (!reader) {
+      if (v.decodable) failures.push({ url: v.url, decoded: false });
+      continue;
+    }
+    const got = [];
+    await reader.run(() => true, async (t, canvas) => { got.push([t, spotOf(canvas)]); });
+    if (got.length !== v.frames.length) failures.push({ url: v.url, frames: got.length, want: v.frames.length });
+    got.forEach(([t, spot], k) => {
+      const want = v.frames[k];
+      if (want && (Math.abs(t - want.t) > 0.002 || far(spot, want.spot))) failures.push({ url: v.url, k, t, spot, want });
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    for (const k of shows ? [0, 5, got.length - 1] : []) {
+      el.currentTime = got[k][0] + 0.3 / v.fps;
+      await new Promise((resolve) => { el.onseeked = resolve; });
+      canvas.getContext('2d').drawImage(el, 0, 0, w, h);
+      const shown = spotOf(canvas);
+      if (far(shown, got[k][1])) failures.push({ url: v.url, k, element: shown, decoded: got[k][1] });
+    }
+  }
+  return { failures, results };
 }
 
 function checkScoring(matches) {
@@ -321,6 +414,13 @@ async function main() {
     report.oneHitFailures = checkOneHit(people.one_hit).slice(0, 10);
     report.joined = (people.joined || []).length;
     report.joinedFailures = checkJoined(people.joined || []).slice(0, 10);
+    report.courts = (data.courts || []).length;
+    report.courtFailures = checkCourts(data.courts || []).slice(0, 10);
+    report.bounces = (data.bounces || []).length;
+    report.bounceFailures = checkBounces(data.bounces || []).slice(0, 10);
+    const videos = await checkVideos(data.videos || []);
+    report.videos = videos.results;
+    report.videoFailures = videos.failures.slice(0, 10);
   }
   document.getElementById('report').textContent = JSON.stringify(report);
   document.title = 'done';

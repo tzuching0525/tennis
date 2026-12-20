@@ -8,11 +8,16 @@ import {
 import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
 import { PoseEngine, joinedPeople, peopleOnCourt, torsoCentre, torsoSize } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
-import { BallFinder, paths as ballPaths } from './core/ball.js';
+import { BallFinder, bounces as ballBounces, paths as ballPaths } from './core/ball.js';
+import {
+  DOUBLES_HALF_WIDTH, HALF_LENGTH, LINES as COURT_LINES, SERVICE_LINE, SINGLES_HALF_WIDTH, WORK_PX as COURT_PX,
+  findCourt, invert, project,
+} from './core/court.js';
+import { openFrames } from './core/mp4.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
-export const APP_VERSION = '14'; // sw.js VERSION ends with it
+export const APP_VERSION = '15'; // sw.js VERSION ends with it
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -181,16 +186,62 @@ function drawPath(view, points, contact = null) {
   }
 }
 
-function showBanner(el, shot, p = null) {
-  if (!shot) { el.hidden = true; return; }
+// ---------------------------------------------------------------- info panel
+// The panel over the video or the camera: the last shot so far (whose, what,
+// its speed and score, whether it was counted from the ball) and the counts
+// so far. rows: the shots so far (session rows, in time order); total: how
+// many shots the video has in all, or null (the camera); others: the
+// opponent's shots seen in the ball only, so far; players: how many there are.
+const KINDS = [['forehand', '正拍'], ['backhand', '反拍'], ['volley', '截擊'], ['serve', '發球'], ['overhead', '高壓']];
+const kindOf = (key) => (['serve', 'overhead', 'volley'].find((k) => key.startsWith(k))
+  || (key.includes('backhand') ? 'backhand' : 'forehand'));
+
+function renderHud(el, rows, { total = null, others = 0, players = 1, fresh = false } = {}) {
+  const real = rows.filter((s) => (s.fixed || s.key) !== NOT_A_SHOT);
+  const last = real[real.length - 1];
+  const line = (cls, ...parts) => {
+    const d = document.createElement('div');
+    d.className = cls;
+    d.append(...parts);
+    return d;
+  };
+  const lines = [];
+  if (last) {
+    const head = [];
+    if (players > 1) {
+      const who = document.createElement('span');
+      who.className = 'who';
+      who.style.background = playerColor(last.p);
+      who.textContent = playerName(last.p);
+      head.push(who);
+    }
+    head.push(labelOf(last.fixed || last.key));
+    lines.push(line('shot', ...head));
+    const facts = [last.speed != null ? `約 ${last.speed} km/h` : '', last.score != null ? `${last.score} 分` : '',
+      last.landing ? `落點：${last.landing}` : '', last.ball ? '看到球' : ''].filter(Boolean);
+    if (facts.length) lines.push(line('facts', facts.join(' · ')));
+  } else {
+    lines.push(line('shot', total === null ? '等待第一拍…' : '還沒有擊球'));
+  }
+  const count = real.length + others;
+  const counts = [total === null ? `第 ${count} 拍` : `第 ${count} / ${total} 拍`];
+  if (players > 1) {
+    for (let p = 1; p <= players; p++) counts.push(`${playerName(p)}：${real.filter((s) => s.p === p).length} 拍`);
+  }
+  if (others) counts.push(`對面 ${others} 拍`);
+  lines.push(line('counts', counts.join(' · ')));
+  const tally = KINDS.map(([k, name]) => [name, real.filter((s) => kindOf(s.fixed || s.key) === k).length])
+    .filter(([, n]) => n).map(([name, n]) => `${name} ${n}`);
+  const speeds = real.map((s) => s.speed).filter((v) => v != null);
+  if (speeds.length) tally.push(`平均 ${Math.round(speeds.reduce((a, b) => a + b, 0) / speeds.length)} km/h`);
+  if (tally.length) lines.push(line('counts', tally.join(' · ')));
+  el.replaceChildren(...lines);
   el.hidden = false;
-  const speed = shownSpeed(shot);
-  const score = shot.rating && shot.rating.score;
-  el.replaceChildren(p ? `${playerName(p)} ${shot.label_zh}` : shot.label_zh);
-  const small = document.createElement('small');
-  small.textContent = [speed != null ? `約 ${fmt(speed)} km/h` : '', score != null ? `${fmt(score)} 分` : '']
-    .filter(Boolean).join(' · ');
-  if (small.textContent) el.append(small);
+  if (fresh) {
+    el.classList.remove('fresh');
+    void el.offsetWidth; // (restarts the animation)
+    el.classList.add('fresh');
+  }
 }
 
 // ------------------------------------------------------------------ speech
@@ -387,7 +438,12 @@ function shotRow(shot, { onFix, onClick, players = 1 } = {}) {
 const live = {
   running: false, stream: null, engine: null, session: null, players: new Map(), t0: null,
   frames: 0, found: 0, last: [], lastShot: null, lastShotP: null, lastShotAt: -Infinity, fpsTimes: [],
+  // The court (courtReader), and where each shot's player stood (their
+  // ankles in the picture, by `${p}:${t}`).
+  court: null, shotFeet: new Map(),
 };
+// Each player's ankles over this many seconds, for where they hit from.
+const FEET_S = 4;
 
 async function startLive() {
   $('live-error').hidden = true;
@@ -419,6 +475,14 @@ async function startLive() {
   live.running = true;
   live.frames = 0; live.found = 0; live.last = []; live.lastShot = null; live.fpsTimes = [];
   live.players = new Map(); live.t0 = null;
+  live.court = courtReader(cam.videoWidth, cam.videoHeight, LIVE_COURT_EVERY_S);
+  live.mapCourt = null;
+  live.court.onCourt = () => {
+    const kept = steadyCourts(live.court.courts.slice(-LIVE_STEADY), cam.videoWidth, cam.videoHeight);
+    live.mapCourt = { G: invert(kept[kept.length - 1].H) };
+  };
+  live.shotFeet = new Map();
+  $('live-court').hidden = true;
   live.session = {
     id: `live-${Date.now()}`, kind: 'live', name: '即時分析', date: new Date().toISOString(), shots: [], view: null, players: 0,
   };
@@ -429,6 +493,7 @@ async function startLive() {
   $('live-tip').hidden = true;
   $('live-summary').hidden = true;
   $('live-shots').replaceChildren();
+  renderHud($('live-hud'), []);
   keepAwake(true);
   requestFrame(cam, onLiveFrame);
 }
@@ -442,7 +507,7 @@ function livePlayer(number) {
   let entry = live.players.get(number);
   if (!entry) {
     const cam = $('camera');
-    entry = { p: live.players.size + 1, analyzer: null };
+    entry = { p: live.players.size + 1, analyzer: null, feet: [] };
     entry.analyzer = new LiveAnalyzer({
       cfg: analysisConfig(), width: cam.videoWidth, height: cam.videoHeight,
       onShot: (shot) => onLiveShot(entry, shot),
@@ -471,7 +536,11 @@ function onLiveFrame(now) {
   for (const [number, entry] of live.players) {
     const person = found.find((q) => q.number === number);
     entry.analyzer.push(t, person ? person.joints : null, person ? person.world : null);
+    if (person) entry.feet.push([t, liveAnkles(person.joints)]);
+    while (entry.feet.length && entry.feet[0][0] < t - FEET_S) entry.feet.shift();
   }
+  // Now and then the court (on its own thread).
+  if (live.court && live.court.due(t - live.t0)) live.court.add(t - live.t0, cam);
   live.fpsTimes.push(now);
   while (live.fpsTimes.length && live.fpsTimes[0] < now - 2000) live.fpsTimes.shift();
   drawLive(t);
@@ -490,13 +559,34 @@ function drawLive(t) {
   const shot = live.lastShot;
   const recent = shot && t - live.lastShotAt < 2.5;
   if (recent && shot.wrist) drawPath(view, shot.wrist);
-  showBanner($('live-banner'), recent ? shot : null, recent && several ? live.lastShotP : null);
+  drawLiveCourt();
   const fps = live.fpsTimes.length / 2;
   const first = [...live.players.values()][0];
   const a = first && first.analyzer;
   const where = a && a.view ? ` · ${a.viewCorrected ? '視角已校正' : '視角正常'}` : '';
   const n = live.last.length;
   $('live-status').textContent = n ? `偵測中 ${n} 人 · ${fps.toFixed(0)} fps${where}` : `找不到人 · ${fps.toFixed(0)} fps`;
+}
+
+// The court map live, once the court was found: everyone where they stand,
+// and where the last shots were hit from.
+function drawLiveCourt() {
+  const canvas = $('live-court');
+  if (!live.mapCourt) return;
+  canvas.hidden = false;
+  const { G } = live.mapCourt;
+  const players = [];
+  for (const r of live.last) {
+    const entry = live.players.get(r.number);
+    const at = entry && standing(G, liveAnkles(r.joints));
+    if (at) players.push({ p: entry.p, at });
+  }
+  const recent = live.session.shots.filter((x) => (x.fixed || x.key) !== NOT_A_SHOT).slice(-MAP_SHOTS.length);
+  const shots = recent.map((x, k) => {
+    const feet = live.shotFeet.get(`${x.p}:${x.t}`);
+    return { p: x.p, from: feet ? standing(G, feet) : null, bounce: null, to: null, alpha: MAP_SHOTS[recent.length - 1 - k] };
+  });
+  drawCourtMap(canvas, { players, shots });
 }
 
 function onLiveShot(entry, shot) {
@@ -516,10 +606,17 @@ function onLiveShot(entry, shot) {
   live.session.shots = everyone.flatMap((e, k) => kept[k].map((s) => {
     const row = { ...sessionShot(s, e.p), t: Math.round((s.time_s - live.t0) * 100) / 100 };
     row.fixed = fixed.get(`${row.p}:${row.t}`) || null;
+    // Where they stood at the contact (while it is remembered).
+    const key = `${row.p}:${row.t}`;
+    if (!live.shotFeet.has(key) && e.feet.length) {
+      const near = e.feet.reduce((a, b) => (Math.abs(b[0] - s.time_s) < Math.abs(a[0] - s.time_s) ? b : a));
+      if (Math.abs(near[0] - s.time_s) < 0.3) live.shotFeet.set(key, near[1]);
+    }
     return row;
   })).sort((x, y) => x.t - y.t);
   live.session.players = live.players.size;
   live.session.view = describeView(entry.analyzer.view, entry.analyzer.viewCorrected);
+  renderHud($('live-hud'), live.session.shots, { players: live.players.size, fresh: true });
   renderLiveShots();
 }
 
@@ -527,7 +624,10 @@ function renderLiveShots() {
   const list = $('live-shots');
   list.replaceChildren(...live.session.shots.slice().reverse().map((s) => shotRow(s, {
     players: live.session.players,
-    onFix: () => { if (!live.running) saveSession(live.session); },
+    onFix: () => {
+      if (!live.running) saveSession(live.session);
+      else renderHud($('live-hud'), live.session.shots, { players: live.players.size });
+    },
   })));
 }
 
@@ -546,7 +646,9 @@ function stopLive() {
   keepAwake(false);
   $('live-stop').hidden = true;
   $('live-start').hidden = false;
-  $('live-banner').hidden = true;
+  $('live-hud').hidden = true;
+  $('live-court').hidden = true;
+  if (live.court) live.court.finish();
   $('live-status').textContent = '';
   fitCanvas($('live-overlay'), 1, 1);
   const s = live.session;
@@ -563,11 +665,11 @@ function stopLive() {
     view: s.view, players: s.players, shots: s.shots });
 }
 
-// "球員1 12 拍、球員2 8 拍"
+// "球員1：12 拍、球員2：8 拍"
 function playerCounts(shots, players) {
   const real = shots.filter((s) => (s.fixed || s.key) !== NOT_A_SHOT);
   const out = [];
-  for (let p = 1; p <= players; p++) out.push(`${playerName(p)} ${real.filter((s) => (s.p || 1) === p).length} 拍`);
+  for (let p = 1; p <= players; p++) out.push(`${playerName(p)}：${real.filter((s) => (s.p || 1) === p).length} 拍`);
   return out.join('、');
 }
 
@@ -577,10 +679,245 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && live.running) keepAwake(true);
 });
 
+// -------------------------------------------------------------------- court
+// The court (core/court.js) is looked for every COURT_EVERY_S of a video (a
+// moving camera moves it), every LIVE_COURT_EVERY_S live. Courts found this
+// share of the picture's long side apart (their corners) are the same one.
+const COURT_EVERY_S = 3;
+const LIVE_COURT_EVERY_S = 5;
+const LIVE_STEADY = 8; // live: the court the last this many found agree on
+const SAME_COURT = 0.05;
+
+// Finds the court in pictures handed to it, on its own thread
+// (core/court-worker.js) where it can: due(t): whether to look again at t;
+// add(t, source); finish(): the courts found, [{ t, H (court metres to
+// video pixels), score }] in time order. onCourt(court) hears of each.
+function courtReader(width, height, every) {
+  const k = Math.min(1, COURT_PX / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * k)); const h = Math.max(1, Math.round(height * k));
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const sx = w / width; const sy = h / height;
+  const reader = {
+    courts: [], pending: 0, lastT: -Infinity, worker: null, onCourt: null,
+    due(t) { return this.pending === 0 && t - this.lastT >= every; },
+    keep(t, c) {
+      if (!c || !c.found) return;
+      const H = c.H;
+      const court = { t, score: c.score, H: [H[0] / sx, H[1] / sx, H[2] / sx, H[3] / sy, H[4] / sy, H[5] / sy, H[6], H[7], H[8]] };
+      this.courts.push(court);
+      if (this.onCourt) this.onCourt(court);
+    },
+    add(t, source) {
+      this.lastT = t;
+      ctx.drawImage(source, 0, 0, w, h);
+      const img = ctx.getImageData(0, 0, w, h);
+      if (this.worker) {
+        this.pending++;
+        this.worker.postMessage({ t, pixels: img.data.buffer, w, h }, [img.data.buffer]);
+      } else {
+        this.keep(t, findCourt(img));
+      }
+    },
+    async finish() {
+      const until = performance.now() + 5000;
+      while (this.pending > 0 && performance.now() < until) await pause(20);
+      if (this.worker) this.worker.terminate();
+      this.worker = null;
+      return this.courts.sort((a, b) => a.t - b.t);
+    },
+  };
+  try {
+    const worker = new Worker(new URL('./core/court-worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data: m }) => { reader.pending = Math.max(0, reader.pending - 1); reader.keep(m.t, m.court); };
+    worker.onerror = (e) => {
+      console.warn('court thread:', e.message);
+      worker.terminate();
+      reader.worker = null;
+      reader.pending = 0;
+    };
+    reader.worker = worker;
+  } catch (err) {
+    console.warn('court thread:', err);
+  }
+  return reader;
+}
+
+const COURT_CORNERS = [[-DOUBLES_HALF_WIDTH, HALF_LENGTH], [DOUBLES_HALF_WIDTH, HALF_LENGTH],
+  [DOUBLES_HALF_WIDTH, -HALF_LENGTH], [-DOUBLES_HALF_WIDTH, -HALF_LENGTH]];
+
+// Without a court found only once when the others found agree among
+// themselves (taken for something else): of three or more, those with
+// another one within SAME_COURT.
+function steadyCourts(courts, width, height) {
+  if (courts.length < 3) return courts;
+  const tol = SAME_COURT * Math.max(width, height);
+  const corners = courts.map((c) => COURT_CORNERS.map(([x, y]) => project(c.H, x, y)));
+  const near = (i, j) => corners[i].every((p, k) => Math.hypot(p[0] - corners[j][k][0], p[1] - corners[j][k][1]) <= tol);
+  const kept = courts.filter((c, i) => courts.some((d, j) => j !== i && near(i, j)));
+  return kept.length ? kept : courts;
+}
+
+// The court found nearest in time to t (courts in time order), or null.
+function courtAt(courts, t) {
+  let best = null;
+  for (const c of courts) if (!best || Math.abs(c.t - t) < Math.abs(best.t - t)) best = c;
+  return best;
+}
+
+// Where the ball bounced (ball.js bounces), each time with the court found
+// nearest then, not near hits (times).
+function courtBounces(tracks, courts, hitTimes) {
+  const out = [];
+  courts.forEach((c, k) => {
+    const from = k ? (courts[k - 1].t + c.t) / 2 : -Infinity;
+    const to = k + 1 < courts.length ? (c.t + courts[k + 1].t) / 2 : Infinity;
+    const near = tracks.filter((tr) => tr[tr.length - 1][0] >= from - 0.5 && tr[0][0] <= to + 0.5);
+    for (const b of ballBounces(near, c.H, hitTimes)) if (b.t >= from && b.t < to) out.push(b);
+  });
+  return out.sort((a, b) => a.t - b.t);
+}
+
+// Where someone stands on the court (metres; the middle of their ankles,
+// [x, y] in the picture, through G: the court's inverse homography), or
+// null if not on or near it.
+function standing(G, ankles) {
+  const known = ankles.filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
+  if (!known.length) return null;
+  const x = known.reduce((a, q) => a + q[0], 0) / known.length;
+  const y = known.reduce((a, q) => a + q[1], 0) / known.length;
+  const [cx, cy] = project(G, x, y);
+  return Number.isFinite(cx) && Math.abs(cx) < DOUBLES_HALF_WIDTH + 6 && Math.abs(cy) < HALF_LENGTH + 8 ? [cx, cy] : null;
+}
+const poseAnkles = (pose, i) => ['left_ankle', 'right_ankle'].map((n) => [pose.joints[n].x[i], pose.joints[n].y[i]]);
+const ANKLES = [JOINT_NAMES.indexOf('left_ankle'), JOINT_NAMES.indexOf('right_ankle')];
+// Live joints: x/y interleaved in JOINT_NAMES order (pose-engine.js jointsOf).
+const liveAnkles = (joints) => ANKLES.map((k) => [joints[2 * k], joints[2 * k + 1]]);
+
+// Where a ball that bounced at court (x, y) landed, as said in the info
+// panel: past the lines (of the doubles court when two are on each side),
+// in a service box, or deep.
+function landing([x, y], doubles) {
+  const half = doubles ? DOUBLES_HALF_WIDTH : SINGLES_HALF_WIDTH;
+  if (Math.abs(x) > half + 0.05 || Math.abs(y) > HALF_LENGTH + 0.05) return '出界';
+  return Math.abs(y) <= SERVICE_LINE ? '發球區' : '後場';
+}
+
+// The court from above, far side up, on a canvas: the players where they
+// stand ([{ p, at: [x, y], dim }]), and shots ([{ p (0: the opponent not
+// followed), from, bounce, to (court [x, y] or null), alpha }]): where each
+// was hit from, where it bounced, and on to who hit it next.
+const MAP_MARGIN = [1.6, 2.4]; // metres shown around the doubles court
+function drawCourtMap(canvas, { players = [], shots = [] }) {
+  const ratio = window.devicePixelRatio || 1;
+  const cw = Math.round(canvas.clientWidth * ratio); const ch = Math.round(canvas.clientHeight * ratio);
+  if (!cw || !ch) return;
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, cw, ch);
+  const xr = DOUBLES_HALF_WIDTH + MAP_MARGIN[0]; const yr = HALF_LENGTH + MAP_MARGIN[1];
+  const s = Math.min(cw / (2 * xr), ch / (2 * yr));
+  const ox = cw / 2; const oy = yr * s; // at the top
+  const at = ([x, y]) => [ox + x * s, oy - y * s];
+  ctx.fillStyle = 'rgba(8, 18, 12, 0.74)';
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(ox - xr * s, 0, 2 * xr * s, 2 * yr * s, 10 * ratio);
+  else ctx.rect(ox - xr * s, 0, 2 * xr * s, 2 * yr * s);
+  ctx.fill();
+  const [x0, y0] = at([-DOUBLES_HALF_WIDTH, HALF_LENGTH]);
+  ctx.fillStyle = 'rgba(46, 96, 150, 0.85)';
+  ctx.fillRect(x0, y0, 2 * DOUBLES_HALF_WIDTH * s, 2 * HALF_LENGTH * s);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.lineWidth = Math.max(1, 0.08 * s);
+  for (const [a, b] of COURT_LINES) {
+    ctx.beginPath();
+    ctx.moveTo(...at(a));
+    ctx.lineTo(...at(b));
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#c9d3ce';
+  ctx.lineWidth = Math.max(1.5, 0.14 * s);
+  ctx.beginPath();
+  ctx.moveTo(...at([-DOUBLES_HALF_WIDTH - 0.9, 0]));
+  ctx.lineTo(...at([DOUBLES_HALF_WIDTH + 0.9, 0]));
+  ctx.stroke();
+  const r = Math.max(3 * ratio, 0.38 * s);
+  for (const shot of shots) {
+    ctx.globalAlpha = shot.alpha;
+    const color = shot.p ? playerColor(shot.p) : '#d9e2dc';
+    ctx.lineWidth = Math.max(1.5 * ratio, 0.12 * s);
+    if (shot.from && shot.bounce) {
+      ctx.strokeStyle = color;
+      ctx.setLineDash([3 * ratio, 3 * ratio]);
+      ctx.beginPath();
+      ctx.moveTo(...at(shot.from));
+      ctx.lineTo(...at(shot.bounce));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (shot.bounce && shot.to) {
+      ctx.strokeStyle = 'rgba(223, 242, 74, 0.6)';
+      ctx.beginPath();
+      ctx.moveTo(...at(shot.bounce));
+      ctx.lineTo(...at(shot.to));
+      ctx.stroke();
+    }
+    if (shot.from) {
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.arc(...at(shot.from), 0.8 * r, 0, 2 * Math.PI);
+      ctx.stroke();
+    }
+    if (shot.bounce) {
+      ctx.fillStyle = '#dff24a';
+      ctx.strokeStyle = '#08120c';
+      ctx.lineWidth = Math.max(1, 0.05 * s);
+      ctx.beginPath();
+      ctx.arc(...at(shot.bounce), r, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+  for (const pl of players) {
+    ctx.globalAlpha = pl.dim ? 0.35 : 1;
+    ctx.fillStyle = playerColor(pl.p);
+    ctx.strokeStyle = '#08120c';
+    ctx.lineWidth = Math.max(1, 0.06 * s);
+    ctx.beginPath();
+    ctx.arc(...at(pl.at), 1.3 * r, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+    if (players.length > 1) {
+      ctx.fillStyle = '#08120c';
+      ctx.font = `700 ${Math.round(1.6 * r)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(pl.p), ...at(pl.at));
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+// How faint each of the last shots on the court map is, the latest first.
+const MAP_SHOTS = [1, 0.55, 0.32, 0.18];
+
 // -------------------------------------------------------------------- video
+// Poses are found in this many frames a second of video (put on an
+// ANALYSIS_FPS grid in between): on SwingVision's held-out videos the learned
+// models judged as well from 15 a second as from 30 (forehand/backhand a
+// point lower at 12, three lower at 10), and it takes half the time.
+const POSE_FPS = 15;
+// Frames the ball finder's thread may be behind before frames are let go.
+const BALL_BACKLOG = 12;
+
 const vid = {
   players: [], // { p, number, result, found }: player 1 the largest
   shots: [], session: null, url: null, current: -1, seeking: false, wasPlaying: false, filter: 0,
+  hudKey: '', hudVersion: 0, hudLast: { count: 0, t: 0 }, events: [],
   // What the analysis saw, for the ball marks and the data file: { w, h, fps,
   // duration, frames, balls (ball frames or null), hits (who sent the ball
   // away, or null), tracks (the ball's paths) }.
@@ -598,6 +935,8 @@ async function analyzeVideoFile(file) {
   $('video-error').hidden = true;
   $('video-results').hidden = true;
   $('video-stage').hidden = true;
+  $('video-hud').hidden = true;
+  $('video-court').hidden = true;
   $('video-progress').hidden = false;
   $('video-bar').value = 0;
   $('video-progress-text').textContent = '載入模型…';
@@ -626,14 +965,16 @@ async function analyzeVideoFile(file) {
     const heard = settings.impactSound ? videoImpacts(file).catch((err) => { console.warn(err); return null; })
       : Promise.resolve(null);
     const started = performance.now();
-    const ball = settings.ball ? ballReader(player) : null;
-    const { frames, frameInterval } = await decodePoses(player, engine, ball);
-    vid.timing = { ...engine.stats, totalMs: performance.now() - started, duration: player.duration };
+    const {
+      frames, frameInterval, poseInterval, balls, courts, how, ballThread,
+    } = await decodePoses(player, engine, file, settings.ball);
+    vid.timing = { ...engine.stats, totalMs: performance.now() - started, duration: player.duration, how, ballThread };
     const w = player.videoWidth; const h = player.videoHeight;
-    // At most ANALYSIS_FPS, as the learned models were trained.
+    // The poses on a grid of at most ANALYSIS_FPS, as the learned models
+    // were trained (filled in between the frames with poses).
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const impacts = await heard;
-    const people = peopleIn(frames, engine, frameInterval).map((number) => {
+    const people = peopleIn(frames, engine, poseInterval).map((number) => {
       const own = frames.map((f) => {
         const q = f.people.find((x) => x.number === number);
         return { t: f.t, pts: q ? q.pts : null, world: q ? q.world : null };
@@ -643,12 +984,12 @@ async function analyzeVideoFile(file) {
     });
     // The shots are counted from the ball when it was seen sent away often
     // enough, else from the motion (only one person hitting at a time).
-    const balls = ball ? ball.finder.finish() : null;
     const seqs = people.map((q) => q.seq);
     const { results, hits } = analyzePeople(seqs, analysisConfig(), { impacts, balls });
     const players = people.map((q, k) => ({ p: k + 1, number: q.number, result: results[k], found: q.found }));
     vid.analysed = { w, h, fps, duration: player.duration, frames, balls, hits,
-      tracks: balls ? shownPaths(ballPaths(balls, seqs), hits) : [] };
+      tracks: balls ? shownPaths(ballPaths(balls, seqs), hits) : [],
+      courts: steadyCourts(courts, w, h), bounces: [] };
     showVideoResult(file.name, players, frames);
     return { players, frames };
   } catch (err) {
@@ -707,66 +1048,215 @@ function shownPaths(paths, hits) {
   return paths.filter((tr) => sent.has(tr[0][0]) || likely(tr));
 }
 
-// Looks for the ball in the whole picture of the frames the pose model gets
+// Looks for the ball in the whole picture of ANALYSIS_FPS frames a second
 // (ball.js): each is drawn from the video on a canvas, its long side scaled
-// to at most WORK_PX.
-function ballReader(player) {
-  const finder = new BallFinder(player.videoWidth, player.videoHeight);
-  const [w, h] = finder.size;
+// to at most WORK_PX, and handed to the finder on its own thread
+// (core/ball-worker.js), or found here where there is no such thread.
+// pending: frames handed over and not yet looked at; cost: the finder's
+// seconds per frame (averaged); grabCost: this thread's, for drawing it.
+// If the thread fails, finish() gives null (the shots are then counted from
+// the motion).
+async function ballReader(player) {
+  const width = player.videoWidth; const height = player.videoHeight;
+  const local = new BallFinder(width, height);
+  const [w, h] = local.size;
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  return {
-    finder,
-    add(t) {
-      if (!finder.wants(t)) return;
-      ctx.drawImage(player, 0, 0, w, h);
-      finder.add(t, ctx.getImageData(0, 0, w, h));
+  const reader = {
+    pending: 0, cost: 0.03, grabCost: 0.004, lastT: -Infinity, worker: null, workerMs: 0, failed: false,
+    wants(t) { return t - this.lastT >= 0.9 / ANALYSIS_FPS; },
+    add(t, source = player) {
+      if (this.failed || !this.wants(t)) return;
+      this.lastT = t;
+      const clock = performance.now();
+      ctx.drawImage(source, 0, 0, w, h);
+      const img = ctx.getImageData(0, 0, w, h);
+      if (this.worker) {
+        this.pending++;
+        this.worker.postMessage({ type: 'frame', t, pixels: img.data.buffer, w, h }, [img.data.buffer]);
+        this.grabCost = 0.8 * this.grabCost + 0.2 * ((performance.now() - clock) / 1000);
+      } else {
+        local.add(t, img);
+        this.cost = 0.8 * this.cost + 0.2 * ((performance.now() - clock) / 1000);
+      }
+    },
+    finish() {
+      if (!this.worker) return Promise.resolve(local.finish());
+      const worker = this.worker;
+      if (this.failed) { worker.terminate(); return Promise.resolve(null); }
+      return new Promise((resolve) => {
+        worker.onmessage = ({ data: m }) => {
+          if (m.type === 'done') this.done(m.ms);
+          else if (m.type === 'frames') { worker.terminate(); resolve(m.frames); }
+        };
+        worker.onerror = (e) => { console.warn('ball finder thread:', e.message); worker.terminate(); resolve(null); };
+        worker.postMessage({ type: 'finish' });
+      });
+    },
+    done(ms) {
+      this.pending--;
+      this.workerMs += ms;
+      this.cost = 0.8 * this.cost + 0.2 * (ms / 1000);
     },
   };
+  // The thread, if it starts (within 3 s).
+  try {
+    const worker = new Worker(new URL('./core/ball-worker.js', import.meta.url), { type: 'module' });
+    const ready = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 3000);
+      worker.onmessage = ({ data: m }) => { if (m.type === 'ready') { clearTimeout(timer); resolve(true); } };
+      worker.onerror = () => { clearTimeout(timer); resolve(false); };
+      worker.postMessage({ type: 'start', width, height });
+    });
+    if (ready) {
+      worker.onmessage = ({ data: m }) => { if (m.type === 'done') reader.done(m.ms); };
+      worker.onerror = (e) => { console.warn('ball finder thread:', e.message); reader.failed = true; reader.pending = 0; };
+      reader.worker = worker;
+    } else {
+      worker.terminate();
+    }
+  } catch (err) {
+    console.warn('ball finder thread:', err);
+  }
+  return reader;
 }
 
-// Plays the video (slowly enough for the pose model) and finds everyone in
-// the frames it gets, at most ANALYSIS_FPS a second of video, then goes back
-// for those it missed. Seeking is slow on a phone, so the playback rate is set
-// for the pose model to keep up and few frames need it.
-// ball (null, or a ballReader) is given the frames in time order: those
-// filled in afterwards are skipped by it.
+// Finds everyone in POSE_FPS frames a second of the video, and the ball (if
+// withBall) in ANALYSIS_FPS. The frames are decoded from the file one after
+// the other where the browser can (core/mp4.js), else the video is played.
 // Returns { frames: [{ t, people: [{ number, pts, world, points }] }] in time
-// order, frameInterval: s }.
-async function decodePoses(player, engine, ball = null) {
-  const frames = [];
+// order, frameInterval: the video's (s, at least 1 / ANALYSIS_FPS),
+// poseInterval: s between the frames with poses, balls: the ball frames (or
+// null), courts: the courts found (courtReader), how: 'decoded' | 'played' }.
+async function decodePoses(player, engine, file, withBall) {
   const w = player.videoWidth; const h = player.videoHeight;
   const duration = player.duration;
-  let cost = 0.05; // seconds per frame, averaged
-  const detectAt = (t, { withBall = true, search = true } = {}) => {
-    const start = performance.now();
-    const found = engine.detect(player, w, h, t, { search });
-    if (ball && withBall) {
-      const clock = performance.now();
-      ball.add(t);
-      engine.stats.ballMs = (engine.stats.ballMs || 0) + performance.now() - clock;
-    }
-    cost = 0.8 * cost + 0.2 * ((performance.now() - start) / 1000);
-    return { t, people: found.map((q) => ({ number: q.number, pts: q.joints, world: q.world, points: q.points })) };
-  };
   const progress = (fraction, text) => {
     $('video-bar').value = fraction;
     const people = engine.count ? ` · 場上 ${engine.count} 人` : '';
     $('video-progress-text').textContent = `${text}${people} ${Math.round(100 * fraction)}%`;
   };
-
   // The first run on the GPU compiles its shaders and can take seconds:
-  // do it before playing, or the start of the video goes by unanalysed. Then
-  // the first frame is searched all over: who is on court.
+  // do it first, or the start of a played video goes by unanalysed.
   const clock = performance.now();
   await seekTo(player, 0);
   engine.warmUp(player, w, h);
   engine.reset();
-  const warmed = performance.now();
+  engine.stats.warmMs = performance.now() - clock;
   $('video-progress-text').textContent = '尋找場上的人…';
+  if (!params.has('play')) {
+    const reader = await openFrames(file, w, h).catch((err) => { console.warn(err); return null; });
+    if (reader) {
+      const ball = withBall ? await ballReader(player) : null;
+      const court = courtReader(w, h, COURT_EVERY_S);
+      try {
+        const out = await decodedPoses(reader, engine, ball, court, duration, progress);
+        const balls = ball ? await ball.finish() : null;
+        engine.stats.ballMs = ball ? ball.workerMs : 0;
+        return { ...out, balls, courts: await court.finish(), how: 'decoded', ballThread: !!(ball && ball.worker) };
+      } catch (err) {
+        // (Then it is played instead, from the start.)
+        console.warn('decoding the video failed:', err);
+        if (ball) await ball.finish();
+        await court.finish();
+        engine.reset();
+      }
+    }
+  }
+  const ball = withBall ? await ballReader(player) : null;
+  const court = courtReader(w, h, COURT_EVERY_S);
+  const out = await playedPoses(player, engine, ball, court, progress);
+  const balls = ball ? await ball.finish() : null;
+  engine.stats.ballMs = ball ? ball.workerMs : 0;
+  return { ...out, balls, courts: await court.finish(), how: 'played', ballThread: !!(ball && ball.worker) };
+}
+
+// engine.detect on one picture, its result as decodePoses gives it; cost:
+// the seconds it took, averaged.
+function detector(engine, w, h) {
+  const d = {
+    cost: 0.05,
+    at(source, t, { search = true } = {}) {
+      const start = performance.now();
+      const found = engine.detect(source, w, h, t, { search });
+      d.cost = 0.8 * d.cost + 0.2 * ((performance.now() - start) / 1000);
+      return { t, people: found.map((q) => ({ number: q.number, pts: q.joints, world: q.world, points: q.points })) };
+    },
+  };
+  return d;
+}
+
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+// Every frame of the video in turn, as fast as the analysis goes: the poses
+// in POSE_FPS a second, the ball in ANALYSIS_FPS (waiting while the ball
+// finder's thread is BALL_BACKLOG frames behind).
+async function decodedPoses(reader, engine, ball, court, duration, progress) {
+  const frames = [];
+  const detect = detector(engine, reader.width, reader.height);
+  const poseStep = 1 / POSE_FPS;
+  const ballStep = 1 / ANALYSIS_FPS;
+  let lastPose = -Infinity;
+  let lastBall = -Infinity;
+  const times = [];
+  let breath = performance.now();
+  const started = performance.now();
+  await reader.run(
+    (t) => {
+      times.push(t);
+      return (ball && t - lastBall >= 0.9 * ballStep) || t - lastPose >= 0.9 * poseStep || court.due(t);
+    },
+    async (t, picture) => {
+      if (court.due(t)) court.add(t, picture);
+      if (ball && t - lastBall >= 0.9 * ballStep) {
+        lastBall = t;
+        while (ball.pending >= BALL_BACKLOG && !ball.failed) await pause(4);
+        ball.add(t, picture);
+      }
+      if (t - lastPose >= 0.9 * poseStep) {
+        lastPose = t;
+        frames.push(detect.at(picture, t));
+      }
+      // Now and then let the page show the progress (and hear from the
+      // ball finder's thread).
+      if (performance.now() - breath > 60) {
+        progress(Math.min(1, t / duration), '分析中…');
+        await pause(0);
+        breath = performance.now();
+      }
+    },
+  );
+  times.sort((a, b) => a - b);
+  const gaps = times.slice(1).map((t, i) => t - times[i]).filter((d) => d > 1e-4).sort((a, b) => a - b);
+  const videoDt = gaps.length ? gaps[Math.floor(gaps.length / 2)] : ballStep;
+  const poseTimes = frames.map((f) => f.t);
+  const poseGaps = poseTimes.slice(1).map((t, i) => t - poseTimes[i]).sort((a, b) => a - b);
+  Object.assign(engine.stats, { decodeMs: performance.now() - started, missing: 0 });
+  return {
+    frames,
+    frameInterval: Math.max(ballStep, Math.min(0.1, videoDt)),
+    poseInterval: poseGaps.length ? poseGaps[Math.floor(poseGaps.length / 2)] : poseStep,
+  };
+}
+
+// Plays the video (slowly enough for the analysis to keep up) and finds
+// everyone in POSE_FPS frames a second of video, and the ball in ANALYSIS_FPS
+// (ball, if given: a ballReader), then goes back for the poses it missed.
+// Seeking is slow on a phone, so the playback rate is set for the pose model
+// and the ball finder to keep up and few frames need it. The ball is not
+// looked for in the frames filled in afterwards.
+async function playedPoses(player, engine, ball, court, progress) {
+  const frames = [];
+  const w = player.videoWidth; const h = player.videoHeight;
+  const duration = player.duration;
+  const detect = detector(engine, w, h);
+  const detectAt = (t, options) => detect.at(player, t, options);
+  const clock = performance.now();
+  // The first frame is searched all over: who is on court.
+  if (ball) ball.add(0);
   frames.push(detectAt(0));
   progress(0, '分析中…');
   const scanned = performance.now();
@@ -775,20 +1265,35 @@ async function decodePoses(player, engine, ball = null) {
   // frames shown in between (callbacks skip frames when detection is slow).
   const intervals = [];
   let previous = null;
-  // A playback rate at which the pose model keeps up with the frames wanted
-  // in a second of video (ANALYSIS_FPS, or fewer in a video with fewer).
-  // Frames come late or are dropped when the page is busy, so the rate is
-  // lowered by 15% whenever a wanted frame was skipped and raised a little
-  // after each one that was not.
-  const step = 1 / ANALYSIS_FPS;
-  let share = 0.5;
-  const wanted = () => {
-    if (intervals.length < 5) return ANALYSIS_FPS;
+  // A playback rate at which this page (the pose model, and drawing the
+  // ball's frames) and the ball finder's thread keep up with the frames
+  // wanted in a second of video (POSE_FPS and ANALYSIS_FPS, or fewer in a
+  // video with fewer). Frames come late or are dropped when the page is
+  // busy, so the rate is lowered by 15% whenever a wanted frame was skipped
+  // (the ball's, when it is looked for) and raised a little after each one
+  // that was not; also while the ball finder falls behind.
+  const poseStep = 1 / POSE_FPS;
+  const ballStep = 1 / ANALYSIS_FPS;
+  const videoFps = () => {
+    if (intervals.length < 5) return 60;
     const recent = intervals.slice(-15).sort((a, b) => a - b);
-    return Math.min(ANALYSIS_FPS, 1 / recent[Math.floor(recent.length / 2)]);
+    return 1 / recent[Math.floor(recent.length / 2)];
   };
-  const rate = () => Math.max(0.1, Math.min(1, share / (wanted() * cost)));
-  let lastT = 0;
+  let share = 0.5;
+  const rate = () => {
+    const fps = videoFps();
+    const poses = Math.min(POSE_FPS, fps);
+    const balls = ball ? Math.min(ANALYSIS_FPS, fps) : 0;
+    const here = poses * detect.cost + (ball ? balls * (ball.worker ? ball.grabCost : ball.cost) : 0);
+    const there = ball && ball.worker ? balls * ball.cost : 0;
+    return Math.max(0.1, Math.min(1, share / Math.max(here, there)));
+  };
+  const steady = (t, last, step) => {
+    const frameStep = Math.max(step, intervals.length ? intervals[intervals.length - 1] : step);
+    share = t - last > 1.6 * frameStep ? Math.max(0.1, 0.85 * share) : Math.min(1, share + 0.005);
+  };
+  let lastPose = 0;
+  let lastBall = 0;
   if (player.requestVideoFrameCallback) {
     player.playbackRate = rate();
     let playing = true; // a callback still pending at the end would also fire on every later seek
@@ -799,17 +1304,25 @@ async function decodePoses(player, engine, ball = null) {
           intervals.push((meta.mediaTime - previous.mediaTime) / (meta.presentedFrames - previous.presentedFrames));
         }
         previous = meta;
-        // Frames closer than the analysis step to the last one are skipped
-        // (a 60 fps video is analysed at 30).
-        if (meta.mediaTime - lastT >= 0.9 * step) {
-          const frameStep = Math.max(step, intervals.length ? intervals[intervals.length - 1] : step);
-          const skipped = meta.mediaTime - lastT > 1.6 * frameStep;
-          share = skipped ? Math.max(0.1, 0.85 * share) : Math.min(1, share + 0.005);
-          lastT = meta.mediaTime;
-          frames.push(detectAt(meta.mediaTime));
-          player.playbackRate = rate();
+        const t = meta.mediaTime;
+        // Frames closer than a step to the last one are skipped (a 60 fps
+        // video has its poses found in 15 frames a second, the ball in 30).
+        if (ball && t - lastBall >= 0.9 * ballStep) {
+          steady(t, lastBall, ballStep);
+          lastBall = t;
+          // (A finder far behind misses a frame rather than fill the memory.)
+          if (ball.pending < BALL_BACKLOG) ball.add(t);
+          else ball.lastT = t;
+          if (ball.pending > BALL_BACKLOG / 3) share = Math.max(0.1, 0.95 * share);
         }
-        progress(meta.mediaTime / duration, '分析中…');
+        if (t - lastPose >= 0.9 * poseStep) {
+          if (!ball) steady(t, lastPose, poseStep);
+          lastPose = t;
+          frames.push(detectAt(t));
+        }
+        if (court.due(t)) court.add(t, player);
+        player.playbackRate = rate();
+        progress(t / duration, '分析中…');
         if (!player.ended) player.requestVideoFrameCallback(onFrame);
       };
       player.requestVideoFrameCallback(onFrame);
@@ -822,16 +1335,17 @@ async function decodePoses(player, engine, ball = null) {
   }
 
   const playedAt = performance.now();
-  // Frames skipped while playing (or all of them without
+  // Pose frames skipped while playing (or all of them without
   // requestVideoFrameCallback): seek to each one. A single frame missing
   // between two analysed ones is left to interpolation. In each gap the
   // people found just before it are followed.
   const played = frames.slice();
   const times = played.map((f) => f.t);
   const median = (xs) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-  const diffs = times.slice(1).map((t, i) => t - times[i]).filter((d) => d > 1e-4);
-  let dt = intervals.length ? median(intervals) : diffs.length ? Math.min(...diffs) : step;
-  dt = Math.max(step, Math.min(0.1, dt));
+  const videoDt = Math.max(1e-3, intervals.length ? median(intervals.slice()) : ballStep);
+  const frameInterval = Math.max(ballStep, Math.min(0.1, videoDt));
+  // (Every other frame of a 24-30 fps video, every fourth of a 60 fps one.)
+  const dt = Math.min(0.15, Math.max(1, Math.round(poseStep / videoDt)) * videoDt);
   const missing = [];
   const edges = [-dt, ...times, duration];
   for (let i = 1; i < edges.length; i++) {
@@ -850,13 +1364,13 @@ async function decodePoses(player, engine, ball = null) {
     }
     last = t;
     await seekTo(player, Math.min(duration, t + 0.1 * dt));
-    frames.push(detectAt(t, { withBall: false, search }));
+    frames.push(detectAt(t, { search }));
     progress((k + 1) / missing.length, '補分析漏掉的畫面…');
   }
   frames.sort((a, b) => a.t - b.t);
-  Object.assign(engine.stats, { warmMs: warmed - clock, scanMs: scanned - warmed, playMs: playedAt - scanned,
+  Object.assign(engine.stats, { scanMs: scanned - clock, playMs: playedAt - scanned,
     gapMs: performance.now() - playedAt, missing: missing.length });
-  return { frames, frameInterval: dt };
+  return { frames, frameInterval, poseInterval: dt };
 }
 
 // What the soundtrack did (pipeline.by_sound), over everyone.
@@ -887,6 +1401,8 @@ const notesOf = (s) => [s.people, s.view, s.ball, s.sound].filter(Boolean).join(
 function showVideoResult(name, players, frames) {
   vid.players = players;
   vid.filter = 0;
+  vid.hudKey = '';
+  vid.hudLast = { count: 0, t: 0 };
   vid.shots = players.flatMap((pl) => pl.result.shots.map((s) => ({ ...sessionShot(s, pl.p), shot: s })))
     .sort((a, b) => a.t - b.t || a.p - b.p);
   const main = players[0] ? players[0].result : null;
@@ -898,6 +1414,13 @@ function showVideoResult(name, players, frames) {
     shots: vid.shots.map(({ shot, ...rest }) => rest),
     back: (main && main.ball && main.ball.used && main.ball.back) || [],
   };
+  // Where the ball bounced on the court found (not near the shots).
+  const a = vid.analysed;
+  if (a) {
+    const hitTimes = [...vid.shots.map((r) => r.t), ...vid.session.back, ...(a.hits || []).map((x) => x.t)];
+    a.bounces = a.courts.length && a.tracks.length ? courtBounces(a.tracks, a.courts, hitTimes) : [];
+  }
+  vid.events = mapEvents();
   const detected = frames.length ? frames.filter((f) => f.people.length).length / frames.length : 0;
   vid.session.detected = detected;
   vid.session.people = !players.length ? '影片裡找不到人'
@@ -990,6 +1513,8 @@ function renderVideoShots() {
       players: vid.players.length,
       onFix: () => {
         vid.session.shots[i].fixed = s.fixed;
+        vid.hudVersion++;
+        vid.events = mapEvents();
         saveSession(vid.session);
         renderVideoSummary();
         renderVideoMarks();
@@ -1051,6 +1576,88 @@ function drawBalls(view, t) {
   }
 }
 
+// The shots of the video as the court map shows them, in time order: { t, p
+// (0: the opponent seen in the ball only), bounce (the first after it, before
+// the next shot, or null), from (where the hitter stood, court metres, or
+// null) }; each shot's row is given where it landed (row.landing).
+function mapEvents() {
+  const a = vid.analysed;
+  if (!a) return [];
+  const doubles = vid.players.length > 2;
+  const events = vid.shots.filter((r) => (r.fixed || r.key) !== NOT_A_SHOT).map((r) => ({ t: r.t, p: r.p, row: r }))
+    .concat((vid.session.back || []).map((t) => ({ t, p: 0, row: null })))
+    .sort((x, y) => x.t - y.t);
+  for (const r of vid.shots) r.landing = null;
+  events.forEach((e, k) => {
+    const next = events[k + 1];
+    const until = Math.min(next ? next.t : Infinity, e.t + 3);
+    e.bounce = a.bounces.find((b) => b.t > e.t + 0.1 && b.t < until) || null;
+    const court = courtAt(a.courts, e.t);
+    const pl = e.p && vid.players.find((x) => x.p === e.p);
+    e.from = null;
+    if (pl && court) {
+      const pose = pl.result.pose;
+      const i = Math.max(0, Math.min(pose.n - 1, Math.round(e.t * pose.fps)));
+      e.from = standing(invert(court.H), poseAnkles(pose, i));
+    }
+    // (A bounce on the hitter's own side is not where their shot landed.)
+    if (e.row && e.bounce && !(e.from && Math.sign(e.from[1]) === Math.sign(e.bounce.court[1]))) {
+      e.row.landing = landing(e.bounce.court, doubles);
+    }
+  });
+  return events;
+}
+
+// The court map at time t of the video (when the court was found): where
+// everyone stands, the last shots shown so far, each one's bounce once the
+// video has got there.
+function drawVideoCourt(t) {
+  const a = vid.analysed;
+  const canvas = $('video-court');
+  if (!a || !a.courts || !a.courts.length) {
+    canvas.hidden = true;
+    return;
+  }
+  canvas.hidden = false;
+  const G = invert(courtAt(a.courts, t).H);
+  const players = [];
+  for (const pl of vid.players) {
+    const pose = pl.result.pose;
+    const i = Math.round(t * pose.fps);
+    if (i < 0 || i >= pose.n) continue;
+    const at = standing(G, poseAnkles(pose, i));
+    if (at) players.push({ p: pl.p, at, dim: !shownShot({ p: pl.p }) });
+  }
+  const events = vid.events || [];
+  const shown = events.filter((e) => e.t <= t && (e.p ? shownShot(e) : !vid.filter)).slice(-MAP_SHOTS.length);
+  const shots = shown.map((e, k) => {
+    const next = events[events.indexOf(e) + 1];
+    const bounce = e.bounce && e.bounce.t <= t ? e.bounce.court : null;
+    const to = bounce && next && next.t <= t && next.p ? next.from : null;
+    return { p: e.p, from: e.from, bounce, to, alpha: MAP_SHOTS[shown.length - 1 - k] };
+  });
+  drawCourtMap(canvas, { players, shots });
+}
+
+// The info panel at time t of the video: the shots shown up to then (drawn
+// again only when that changes).
+function drawVideoHud(t) {
+  const upto = vid.shots.filter((s) => shownShot(s) && s.t <= t);
+  const others = vid.filter ? 0 : (vid.session.back || []).filter((b) => b <= t).length;
+  const key = `${vid.filter}|${upto.length}|${others}|${vid.hudVersion}`;
+  if (key === vid.hudKey) return;
+  // A new shot while playing flashes; one reached by jumping does not.
+  const last = vid.hudLast;
+  const fresh = !$('player').paused && upto.length === last.count + 1 && t - last.t < 0.5;
+  vid.hudKey = key;
+  vid.hudLast = { count: upto.length, t };
+  renderHud($('video-hud'), upto, {
+    total: vid.shots.filter((s) => shownShot(s) && s.fixed !== NOT_A_SHOT).length
+      + (vid.filter ? 0 : (vid.session.back || []).length),
+    others, players: vid.players.length, fresh,
+  });
+}
+
 function drawVideo() {
   const player = $('player');
   if (vid.analysed && !$('video-results').hidden) {
@@ -1088,15 +1695,15 @@ function drawVideo() {
       }
       const c = s.features.contact_frame;
       drawPath(view, path, i >= c && Number.isFinite(q.x[c]) ? [q.x[c], q.y[c]] : null);
-      showBanner($('video-banner'), i >= c ? s : null, several ? row.p : null);
-    } else {
-      showBanner($('video-banner'), null);
     }
+    drawVideoHud(player.currentTime);
+    drawVideoCourt(player.currentTime);
     if (active !== vid.current) {
       vid.current = active;
       for (const li of $('video-shots').children) li.classList.toggle('current', Number(li.dataset.index) === active);
       for (const b of $('video-marks').children) b.classList.toggle('current', Number(b.dataset.index) === active);
     }
+    if (vid.hudLast) vid.hudLast.t = player.currentTime;
     if (!vid.seeking && player.duration) $('video-seek').value = String(Math.round((1000 * player.currentTime) / player.duration));
     $('video-play').textContent = player.paused ? '▶ 播放' : '❚❚ 暫停';
     $('video-clock').textContent = `${player.currentTime.toFixed(1)} / ${fmt(player.duration, 1)} s`;
@@ -1188,6 +1795,10 @@ function analysisData() {
     balls: a.balls && a.balls.map((f) => [round(f.t, 1e4),
       f.blobs.map((b) => [round(b.x, 10), round(b.y, 10), round(b.area, 10), round(b.score, 1e3)])]),
     view: vid.session.view, shots: vid.session.shots,
+    // The courts found ([t, H: court metres to picture pixels]) and where
+    // the ball bounced ([t, x, y (picture), court x, court y]).
+    courts: (a.courts || []).map((c) => [round(c.t, 1e3), ...c.H.map((v) => Number(v.toPrecision(9)))]),
+    bounces: (a.bounces || []).map((b) => [round(b.t, 1e3), round(b.x, 10), round(b.y, 10), round(b.court[0], 100), round(b.court[1], 100)]),
   };
 }
 $('video-data').addEventListener('click', () => vid.session && vid.analysed && download(
