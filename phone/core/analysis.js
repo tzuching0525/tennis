@@ -1033,6 +1033,40 @@ export function inPicture(pose, frame, cfg) {
 // pipeline.IN_PLAY_S: someone else sent the ball this soon before: in play, no serve.
 export const IN_PLAY_S = 2.0;
 
+// pipeline.BALL_SIDE_*: forehand or backhand from where the ball was when it
+// was hit: on the player's right a forehand, everyone taken as right-handed
+// unless set left-handed; not side-on, nor this near the middle of the hips.
+export const BALL_SIDE_TORSOS = 0.3;
+export const BALL_SIDE_MAX_SIDE_ON_DEG = 75.0;
+
+// pipeline.ball_x_at: where the ball was across the picture at t when it was
+// hit, its track after ([t, x, y, ...], ...) followed back from its first two points.
+export function ballXAt(track, t) {
+  if (!track || !track.length) return NaN;
+  const [t0, x0] = track[0];
+  if (track.length < 2 || track[1][0] <= t0) return x0;
+  const [t1, x1] = track[1];
+  return x0 + ((x1 - x0) / (t1 - t0)) * (t - t0);
+}
+
+// pipeline.ball_side: 'forehand' | 'backhand' from where the ball was across
+// the player when hit (x: picture pixels at t; seq: the pose as filmed; far:
+// seen from the front), or null when not known or too near the middle.
+export function ballSide(seq, t, x, far, cfg) {
+  if (!Number.isFinite(x) || seq.n === 0) return null;
+  const i = Math.min(Math.max(pyRound(t * seq.fps), 0), seq.n - 1);
+  const j = seq.joints;
+  const hx = (j.left_hip.x[i] + j.right_hip.x[i]) / 2;
+  const hy = (j.left_hip.y[i] + j.right_hip.y[i]) / 2;
+  const dx = (j.left_shoulder.x[i] + j.right_shoulder.x[i]) / 2 - hx;
+  const dy = (j.left_shoulder.y[i] + j.right_shoulder.y[i]) / 2 - hy;
+  const torso = Math.sqrt(dx * dx + dy * dy);
+  if (!(Number.isFinite(torso) && torso > 0 && Number.isFinite(hx))) return null;
+  const across = ((x - hx) / torso) * (far ? -1 : 1); // the player's right positive
+  if (Math.abs(across) < BALL_SIDE_TORSOS) return null;
+  return (across > 0) === (cfg.handedness !== 'left') ? 'forehand' : 'backhand';
+}
+
 export function isServe(t, wristMs, shots, cfg) {
   const floor = finite(wristMs) ? cfg.serve_pause_ratio * pyMin(wristMs, MAX_WRIST_MS) : 0;
   let previous = null;
@@ -1068,12 +1102,15 @@ export function bySound(candidates, impacts, cfg) {
 // pipeline.from_ball: one stroke per time the ball was sent away (hits, s),
 // at that time: the nearest swing within cfg.ball_swing_s, else one made at
 // the fastest movement of the hands within that (or at that time if it is not
-// known). seq: the cleaned pose the motion is of.
-export function fromBall(candidates, hits, seq, motion, cfg, context = null) {
+// known). seq: the cleaned pose the motion is of. A groundstroke's or
+// volley's side is sideAt(t, x) where that says, x the ball's place across
+// the picture then (hitX, in hits' order).
+export function fromBall(candidates, hits, seq, motion, cfg, context = null, hitX = null, sideAt = null) {
   const out = [];
   const free = [...candidates];
   const frameAt = (t) => Math.min(Math.max(pyRound(t * seq.fps), 0), seq.n - 1);
-  for (const t of [...hits].sort((a, b) => a - b)) {
+  const pairs = hits.map((t, k) => [t, hitX ? hitX[k] : NaN]).sort((a, b) => a[0] - b[0]);
+  for (const [t, ballX] of pairs) {
     let cand = null;
     for (const c of free) {
       const d = Math.abs(c.features.contact_time_s - t);
@@ -1098,6 +1135,8 @@ export function fromBall(candidates, hits, seq, motion, cfg, context = null) {
       const x = [...cand.inputs.slice(0, -CONTEXT_INPUTS.length), ...context(cand.features.contact_frame, t)];
       cand = { ...cand, cls: classifyLearned(x), inputs: x };
     }
+    const side = sideAt && cand.cls.side != null ? sideAt(t, ballX) : null;
+    if (side !== null) cand = { ...cand, cls: { ...cand.cls, side } };
     out.push({ ...cand, features: { ...cand.features, contact_time_s: t, contact_frame: frameAt(t) }, ball_seen: true });
   }
   return out.sort((a, b) => a.features.contact_time_s - b.features.contact_time_s);
@@ -1179,8 +1218,9 @@ export function serveRoutine(candidates, speed, cfg) {
 // stretch than the window it analyses; undefined = estimate here).
 // options.impacts: the soundtrack's impact sounds ([{ t, db }], sound.js);
 // options.hits: when the shots are counted from the ball (analyzePeople), the
-// times this person sent it away: each is a shot, other swings are not.
-// options.far: the person is on the far side (where they are is not used);
+// times this person sent it away: each is a shot, other swings are not;
+// options.hitX: where the ball was across the picture then (ballXAt), for
+// forehand or backhand (ballSide). options.far: the person is on the far side (where they are is not used);
 // options.usual: where they usually stand (live analysis: from a longer
 // stretch; undefined = from this pose).
 export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
@@ -1194,6 +1234,9 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   const corrected = !!view && cfg.view_correction !== 'off'
     && (cfg.view_correction === 'on' || needsCorrection(view, cfg));
   const shown = cleanPose(seq, cfg);
+  const sideView = view || !seq.world || !(options.hitX && options.hitX.length) ? view : estimateView(seq);
+  const byBallSide = !sideView || sideView.side_on_deg < BALL_SIDE_MAX_SIDE_ON_DEG;
+  const sideAt = (t, x) => (byBallSide ? ballSide(shown, t, x, !!options.far, cfg) : null);
   const clean = corrected ? cleanPose(standardView(seq, view), cfg) : shown;
   const motion = computeBodyMotion(clean, cfg, options.orientation || null);
   const candidates = [];
@@ -1211,7 +1254,7 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
   if (!clean.world) cfg = { ...cfg, serve_routine_ratio: 0, serve_pause_ratio: 0 };
   const shots = [];
   const strokes = options.hits == null ? realStrokes(heard.candidates, cfg, minMs)
-    : fromBall(heard.candidates, options.hits, clean, motion, cfg, context);
+    : fromBall(heard.candidates, options.hits, clean, motion, cfg, context, options.hitX || null, sideAt);
   for (const { features, wrist, cls, inputs: x, ball_seen: ballSeen } of strokes) {
     let stroke = cls.stroke;
     const t = features.contact_time_s;
@@ -1270,6 +1313,7 @@ export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
     ...analyze(seq, cfg, {
       ...rest,
       hits: counted.filter((c) => c[1] === k).map((c) => c[0]),
+      hitX: counted.filter((c) => c[1] === k).map((c) => ballXAt(c[2], c[0])),
       others: [...counted.filter((c) => c[1] !== k).map((c) => c[0]), ...check.back],
       far: far[k],
     }),

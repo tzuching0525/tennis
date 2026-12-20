@@ -8,7 +8,7 @@ import pytest
 
 from tennis_ai import ball, learned
 from tennis_ai.config import AnalysisConfig
-from tennis_ai.pipeline import analyze, analyze_people
+from tennis_ai.pipeline import analyze, analyze_people, ball_side, ball_x_at
 from tennis_ai.pose import LANDMARKS, PoseSequence
 from tennis_ai.synthetic import DEMO_RALLY, SwingSpec, make_ball_frames, make_rally
 
@@ -556,3 +556,28 @@ def test_a_phone_analysis_file_is_read_back(tmp_path, capsys):
     old = {**data, "version": 2}
     (tmp_path / "b.json").write_text(json.dumps(old), encoding="utf-8")
     assert phone_data.load(tmp_path / "b.json", 1)[1] is None
+
+
+def test_forehand_or_backhand_is_where_the_ball_was_when_hit():
+    """The player's right is a right-handed player's forehand: seen from
+    behind that is the picture's right, from the front (a far player) its left."""
+    kp = np.full((30, 33, 2), np.nan)
+    for name, (x, y) in {
+        "left_hip": (480, 600),
+        "right_hip": (520, 600),
+        "left_shoulder": (470, 500),
+        "right_shoulder": (530, 500),
+    }.items():
+        kp[:, LANDMARKS[name]] = (x, y)
+    seq = PoseSequence(kp, 30.0, 1280, 720)  # hips at x 500, torso 100 px
+    right, left = AnalysisConfig(handedness="right"), AnalysisConfig(handedness="left")
+    assert ball_side(seq, 0.5, 560.0, False, right) == "forehand"
+    assert ball_side(seq, 0.5, 440.0, False, right) == "backhand"
+    assert ball_side(seq, 0.5, 560.0, True, right) == "backhand"  # facing the camera
+    assert ball_side(seq, 0.5, 560.0, False, left) == "backhand"
+    assert ball_side(seq, 0.5, 520.0, False, right) is None  # too near the middle
+    assert ball_side(seq, 0.5, math.nan, False, right) is None
+    # Where the ball was then: its track after, followed back.
+    assert ball_x_at(((1.0, 110.0, 50.0), (1.1, 130.0, 40.0)), 0.95) == pytest.approx(100.0)
+    assert ball_x_at(((1.0, 110.0, 50.0),), 0.95) == 110.0
+    assert math.isnan(ball_x_at((), 0.95))

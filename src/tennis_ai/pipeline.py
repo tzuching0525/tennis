@@ -11,7 +11,7 @@ import numpy as np
 from . import ball, learned, sound
 from .classify import StrokeClass, classify_swing, shot_label
 from .config import AnalysisConfig
-from .pose import PoseSequence, clean_pose
+from .pose import LANDMARKS, PoseSequence, clean_pose
 from .rating import ShotRating, rate_shot
 from .swing import (
     BodyMotion,
@@ -107,6 +107,18 @@ class Analysis:
 
 IN_PLAY_S = 2.0  # someone else sent the ball this soon before: in play, no serve
 
+# Forehand or backhand from where the ball was when it was hit (when it was
+# seen): on the player's right a forehand, on the left a backhand, everyone
+# taken as right-handed unless set left-handed. The swing alone often had it
+# wrong: on the three test clips the model called all 4 backhands forehands
+# (the ball: 7 of 8 right), on held-out SwingVision clips the ball gave 75%
+# for near players (the model 61%). The near player is taken as seen from
+# behind, a far one from the front; not when the camera is side-on (there
+# left and right in the picture are in front and behind), nor when the ball
+# was this near the middle of the hips (torso lengths).
+BALL_SIDE_TORSOS = 0.3
+BALL_SIDE_MAX_SIDE_ON_DEG = 75.0
+
 
 def analyze_pose(seq: PoseSequence, cfg: AnalysisConfig | None = None) -> list[Shot]:
     return analyze_people([seq], cfg)[0].shots
@@ -119,6 +131,7 @@ def analyze(
     hits: list[float] | None = None,
     others: list[float] | None = None,
     far: bool = False,
+    hit_x: list[float] | None = None,
 ) -> Analysis:
     """Shots plus what the display needs: the detected orientation and the cleaned pose.
 
@@ -131,6 +144,8 @@ def analyze(
     swings are not.
     others: with hits, when someone else sent the ball (or it came back from
     someone not followed): an overhead within IN_PLAY_S after it is no serve.
+    hit_x: with hits, where the ball was across the picture then (ball_x_at):
+    forehand or backhand from it (ball_side).
     The learned stroke type also sees how long after it a shot came, and,
     unless far (the person is on the far side), where the person was
     (learned.CONTEXT_INPUTS).
@@ -150,6 +165,14 @@ def analyze(
         or needs_correction(view, cfg.view_min_side_on_deg, cfg.view_min_elev_deg)
     )
     shown = clean_pose(seq, cfg.max_gap_s, cfg.smoothing_window_s)
+    side_view = (
+        view if view is not None or seq.world is None or not hit_x else estimate_view(seq.world)
+    )
+    by_ball_side = side_view is None or side_view.side_on_deg < BALL_SIDE_MAX_SIDE_ON_DEG
+
+    def side_at(t: float, x: float) -> str | None:
+        return ball_side(shown, t, x, far, cfg) if by_ball_side else None
+
     if corrected:
         seq = clean_pose(standard_view(seq, view), cfg.max_gap_s, cfg.smoothing_window_s)
     else:
@@ -174,7 +197,7 @@ def analyze(
     if hits is None:
         strokes = real_strokes(candidates, cfg, min_ms)
     else:
-        strokes = from_ball(candidates, hits, seq, motion, cfg, context)
+        strokes = from_ball(candidates, hits, seq, motion, cfg, context, hit_x, side_at)
 
     shots: list[Shot] = []
     for cand in strokes:
@@ -229,14 +252,19 @@ def from_ball(
     motion: BodyMotion,
     cfg: AnalysisConfig,
     context: Context | None = None,
+    hit_x: list[float] | None = None,
+    side_at: Callable[[float, float], str | None] | None = None,
 ) -> list[Candidate]:
     """One stroke per time the ball was sent away (hits, s), at that time: the
     nearest swing within cfg.ball_swing_s, else one made at the fastest
     movement of the hands within that (or at that time if it is not known).
-    With the learned models it is classified again as at that time (context)."""
+    With the learned models it is classified again as at that time (context).
+    A groundstroke's or volley's side is side_at(t, x) where that says, x
+    the ball's place across the picture then (hit_x, in hits' order)."""
     out: list[Candidate] = []
     free = list(candidates)
-    for t in sorted(hits):
+    xs = hit_x if hit_x is not None else [math.nan] * len(hits)
+    for t, ball_x in sorted(zip(hits, xs, strict=True), key=lambda h: h[0]):
         near = [c for c in free if abs(c.features.contact_time_s - t) <= cfg.ball_swing_s]
         if near:
             cand = min(near, key=lambda c: abs(c.features.contact_time_s - t))
@@ -254,6 +282,9 @@ def from_ball(
             x = cand.inputs[: -len(learned.CONTEXT_INPUTS)]
             x += context(cand.features.contact_frame, t)
             cand = replace(cand, cls=learned.classify(x), inputs=x)
+        side = side_at(t, ball_x) if side_at is not None and cand.cls.side is not None else None
+        if side is not None:
+            cand = replace(cand, cls=replace(cand.cls, side=side))
         frame = min(max(round(t * seq.fps), 0), seq.num_frames - 1)
         feats = replace(cand.features, contact_time_s=t, contact_frame=frame)
         out.append(replace(cand, features=feats, ball_seen=True))
@@ -321,11 +352,46 @@ def analyze_people(
                 [t for t, p, _ in counted if p == k],
                 [t for t, p, _ in counted if p != k] + check["back"],
                 far[k],
+                [ball_x_at(track, t) for t, p, track in counted if p == k],
             ),
             ball=check,
         )
         for k, seq in enumerate(people)
     ]
+
+
+def ball_x_at(track: tuple, t: float) -> float:
+    """Where the ball was across the picture (pixels) at t, when it was hit:
+    its track after (ball.Hit.track: (t, x, y), ...) followed back from its
+    first two points."""
+    if not track:
+        return math.nan
+    t0, x0 = track[0][0], track[0][1]
+    if len(track) < 2 or track[1][0] <= t0:
+        return float(x0)
+    t1, x1 = track[1][0], track[1][1]
+    return float(x0 + (x1 - x0) / (t1 - t0) * (t - t0))
+
+
+def ball_side(seq: PoseSequence, t: float, x: float, far: bool, cfg: AnalysisConfig) -> str | None:
+    """Forehand or backhand from where the ball was across the player when
+    hit (x: picture pixels at time t; seq: the pose as filmed): the player's
+    right is a right-handed player's forehand (see BALL_SIDE_TORSOS); None
+    when it is not known or too near the middle."""
+    if not math.isfinite(x) or seq.num_frames == 0:
+        return None
+    kp = seq.keypoints[min(max(round(t * seq.fps), 0), seq.num_frames - 1)]
+    hips = (kp[LANDMARKS["left_hip"]] + kp[LANDMARKS["right_hip"]]) / 2
+    shoulders = (kp[LANDMARKS["left_shoulder"]] + kp[LANDMARKS["right_shoulder"]]) / 2
+    dx, dy = float(shoulders[0] - hips[0]), float(shoulders[1] - hips[1])
+    torso = math.sqrt(dx * dx + dy * dy)
+    if not (math.isfinite(torso) and torso > 0 and math.isfinite(float(hips[0]))):
+        return None
+    across = (x - float(hips[0])) / torso * (-1.0 if far else 1.0)  # the player's right positive
+    if abs(across) < BALL_SIDE_TORSOS:
+        return None
+    right_handed = cfg.handedness != "left"
+    return "forehand" if (across > 0) == right_handed else "backhand"
 
 
 def came_back(rally: ball.Rally, counted: list[tuple[float, int, tuple]]) -> list[float]:

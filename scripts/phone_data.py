@@ -123,7 +123,7 @@ def report(path: Path, hits: bool = False) -> None:
     for k, ((_, _, mine), result) in enumerate(zip(loaded, results, strict=True)):
         if len(loaded) > 1:
             print(f"player {k + 1} of {len(loaded)}:")
-        phone = {round(s["t"], 2): s for s in mine["shots"]}
+        phone = {round(s["t"], 2): s for s in mine["shots"] if not s.get("added")}
         for shot in result.shots:
             got = phone.get(round(shot.time_s, 2))
             fixed = f" -> user: {got['fixed']}" if got and got.get("fixed") else ""
@@ -134,6 +134,9 @@ def report(path: Path, hits: bool = False) -> None:
         missing = sorted(set(phone) - {round(s.time_s, 2) for s in result.shots})
         if missing:
             print("  on the phone only:", missing)
+        added = [f"{s['t']:.2f}s {s.get('fixed')}" for s in mine["shots"] if s.get("added")]
+        if added:
+            print("  missed (added by the user):", ", ".join(added))
 
 
 if __name__ == "__main__":

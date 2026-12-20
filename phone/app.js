@@ -17,7 +17,7 @@ import { openFrames } from './core/mp4.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
-export const APP_VERSION = '15'; // sw.js VERSION ends with it
+export const APP_VERSION = '16'; // sw.js VERSION ends with it
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -381,19 +381,41 @@ function renderSummary(el, shots, extra = '', others = 0) {
 
 // One shot as a list row; onFix(key) when the player corrects the label.
 // players: how many there are (the row says whose shot it is when more than one).
-function shotRow(shot, { onFix, onClick, players = 1 } = {}) {
+// A shot the user added (shot.added): onPlayer(shot) when they say whose it
+// is, onRemove(shot) to take it away again.
+function shotRow(shot, { onFix, onClick, onPlayer, onRemove, players = 1 } = {}) {
   const li = document.createElement('li');
   const time = document.createElement('span');
   time.className = 'time';
   time.textContent = `${shot.t.toFixed(1)}s`;
-  if (players > 1 && shot.p) {
+  if (players > 1 && shot.p && onPlayer) {
+    const pick = document.createElement('select');
+    pick.className = 'player-pick';
+    pick.setAttribute('aria-label', '誰打的');
+    for (let p = 1; p <= players; p++) pick.append(new Option(playerName(p), String(p)));
+    pick.value = String(shot.p);
+    pick.style.borderColor = playerColor(shot.p);
+    pick.addEventListener('click', (e) => e.stopPropagation());
+    pick.addEventListener('change', () => {
+      shot.p = Number(pick.value);
+      pick.style.borderColor = playerColor(shot.p);
+      onPlayer(shot);
+    });
+    time.prepend(pick);
+  } else if (players > 1 && shot.p) {
     const tag = document.createElement('small');
     tag.className = 'player-tag';
     tag.style.background = playerColor(shot.p);
     tag.textContent = playerName(shot.p);
     time.prepend(tag);
   }
-  if (shot.ball) {
+  if (shot.added) {
+    li.classList.add('added');
+    const tag = document.createElement('small');
+    tag.className = 'added-tag';
+    tag.textContent = '補上的';
+    time.append(tag);
+  } else if (shot.ball) {
     const tag = document.createElement('small');
     tag.className = 'ball-tag';
     tag.textContent = '看到球';
@@ -420,6 +442,16 @@ function shotRow(shot, { onFix, onClick, players = 1 } = {}) {
     label.append(sel);
   } else {
     label.textContent = labelOf(shot.fixed || shot.key);
+  }
+  if (onRemove) {
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'remove';
+    x.textContent = '✕';
+    x.title = '刪除補上的這一拍';
+    x.setAttribute('aria-label', x.title);
+    x.addEventListener('click', (e) => { e.stopPropagation(); onRemove(shot); });
+    label.append(x);
   }
   const speed = document.createElement('span');
   speed.className = 'speed';
@@ -1437,6 +1469,8 @@ function showVideoResult(name, players, frames) {
     vid.session.tip = '球員在畫面中太小或被擋住時會漏抓：可以拍近一點，或讓球員占畫面高度 1/4 以上';
   }
   renderVideoSummary();
+  renderAccuracy();
+  $('video-labels-status').hidden = true;
   reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.people.length).length,
     players: players.map((pl) => ({ p: pl.p, found: pl.found, shots: pl.result.shots.length })), timing: vid.timing,
     view: vid.session.view, sound: main && main.sound, ball: main && main.ball, shots: vid.session.shots,
@@ -1509,16 +1543,18 @@ function renderVideoMarks() {
 function renderVideoShots() {
   renderVideoMarks();
   const rows = vid.shots.map((s, i) => {
+    const remove = () => {
+      vid.shots.splice(vid.shots.indexOf(s), 1);
+      syncShots();
+    };
     const li = shotRow(s, {
       players: vid.players.length,
       onFix: () => {
-        vid.session.shots[i].fixed = s.fixed;
-        vid.hudVersion++;
-        vid.events = mapEvents();
-        saveSession(vid.session);
-        renderVideoSummary();
-        renderVideoMarks();
+        if (s.added && s.fixed === NOT_A_SHOT) remove();
+        else syncShots({ list: false });
       },
+      onPlayer: s.added ? () => syncShots() : null,
+      onRemove: s.added ? remove : null,
       onClick: () => jumpToShot(s),
     });
     li.dataset.index = String(i);
@@ -1547,6 +1583,195 @@ function opponentRow(t) {
   label.textContent = '對面（從球被打回來推算）';
   li.append(time, label);
   return li;
+}
+
+// After the shots changed (corrected, added, taken away, labels loaded): the
+// saved session, the info panel, the court map, the list (unless list is
+// false: a label was just picked there), the marks, summary and accuracy.
+function syncShots({ list = true } = {}) {
+  vid.session.checked = true;
+  vid.shots.sort((a, b) => a.t - b.t || a.p - b.p);
+  vid.events = mapEvents();
+  vid.session.shots = vid.shots.map(({ shot, ...rest }) => rest);
+  vid.hudVersion++;
+  saveSession(vid.session);
+  if (list) renderVideoShots(); else renderVideoMarks();
+  renderVideoSummary();
+  renderAccuracy();
+}
+
+// A shot the app missed, added by the user at t: whose (p) and what (key).
+function addedShot(t, p, key) {
+  return { t: Math.round(t * 100) / 100, p, key: null, label: null, speed: null, score: null, ball: null,
+    fixed: key, added: true, shot: null };
+}
+
+// Who most likely hit at t (a shot added by hand): of the players, the one
+// whose wrists moved fastest (torso lengths a second) within HITTER_WINDOW_S.
+const HITTER_WINDOW_S = 0.3;
+function likelyHitter(t) {
+  const a = vid.analysed;
+  if (vid.filter) return vid.filter;
+  if (!a || vid.players.length < 2) return vid.players.length ? vid.players[0].p : 1;
+  const at = (name) => JOINT_NAMES.indexOf(name);
+  const wrists = [at('left_wrist'), at('right_wrist')];
+  const [ls, rs, lh, rh] = ['left_shoulder', 'right_shoulder', 'left_hip', 'right_hip'].map(at);
+  const torso = (q) => Math.hypot((q[2 * ls] + q[2 * rs] - q[2 * lh] - q[2 * rh]) / 2,
+    (q[2 * ls + 1] + q[2 * rs + 1] - q[2 * lh + 1] - q[2 * rh + 1]) / 2);
+  let best = vid.players[0].p; let top = -1;
+  for (const pl of vid.players) {
+    let prev = null; let fastest = 0;
+    for (const f of a.frames) {
+      if (f.t < t - HITTER_WINDOW_S || f.t > t + HITTER_WINDOW_S) continue;
+      const q = f.people.find((x) => x.number === pl.number);
+      if (!q) { prev = null; continue; }
+      const size = torso(q.pts);
+      if (prev && size > 0 && f.t > prev.t) {
+        for (const w of wrists) {
+          const v = Math.hypot(q.pts[2 * w] - prev.pts[2 * w], q.pts[2 * w + 1] - prev.pts[2 * w + 1]) / (f.t - prev.t) / size;
+          if (Number.isFinite(v)) fastest = Math.max(fastest, v);
+        }
+      }
+      prev = { t: f.t, pts: q.pts };
+    }
+    if (fastest > top) { top = fastest; best = pl.p; }
+  }
+  return best;
+}
+
+// 補一拍: a shot the app missed, at the video's current time (pause on the
+// hit first), of whoever most likely hit then; the user then sets what it was.
+function addMissedShot() {
+  if (!vid.session) return;
+  const player = $('player');
+  player.pause();
+  vid.shots.push(addedShot(player.currentTime, likelyHitter(player.currentTime), LABELS[0].key));
+  syncShots();
+}
+
+// How right the app was, going by the user's corrections (or the labels
+// loaded): shots found and missed, and of those found the label, the kind of
+// stroke and forehand/backhand.
+function renderAccuracy() {
+  const el = $('video-accuracy');
+  const shots = vid.session.shots.filter(shownShot);
+  const found = shots.filter((s) => !s.added);
+  const real = found.filter((s) => (s.fixed || s.key) !== NOT_A_SHOT);
+  const extra = found.length - real.length;
+  const missed = shots.filter((s) => s.added && s.fixed !== NOT_A_SHOT).length;
+  const right = real.filter((s) => !s.fixed).length;
+  if (!vid.session.checked) {
+    el.textContent = '還沒有修改。看影片時發現判斷錯了就在上面改掉；漏掉的球，把影片停在擊球那一刻再按「＋ 補一拍漏掉的球」；'
+      + '也可以載入之前存的標註檔（這個 App 下載的 CSV／JSON）。這裡就會算出準確率。';
+    return;
+  }
+  const part = (key) => key.split('|');
+  const kindRight = real.filter((s) => part(s.fixed || s.key)[0] === part(s.key)[0]).length;
+  const sided = real.filter((s) => part(s.fixed || s.key)[1] && part(s.key)[1]);
+  const sideRight = sided.filter((s) => part(s.fixed || s.key)[1] === part(s.key)[1]).length;
+  const pct = (a, b) => (b ? `${Math.round((100 * a) / b)}%` : '—');
+  el.replaceChildren(...[
+    `依你的修改，實際 ${real.length + missed} 拍：App 找到 ${real.length} 拍（${pct(real.length, real.length + missed)}），`
+      + `漏掉 ${missed} 拍，多抓 ${extra} 拍（不是擊球）。`,
+    `找到的 ${real.length} 拍裡，球種完全對 ${right} 拍（${pct(right, real.length)}）；`
+      + `擊球類型（發球／落地球／截擊／高壓）對 ${kindRight} 拍（${pct(kindRight, real.length)}）；`
+      + `正反拍對 ${sideRight}／${sided.length} 拍（${pct(sideRight, sided.length)}）。`,
+  ].map((text) => Object.assign(document.createElement('div'), { textContent: text })));
+}
+
+// The labels in a file the user saved earlier: [{ t, p (or null), key }],
+// the real shots only. This app's CSV (its label and corrected columns, a
+// missed shot's label being （漏抓）) or JSON (a session or analysis data:
+// shots with key and fixed), or a labels CSV as `tennis-ai analyze --labels`
+// reads (time_s, stroke, side, spin, and optionally player).
+const MISSED_LABEL = '（漏抓）';
+function labelsFromFile(name, text) {
+  const keyOfLabel = (label) => (label === labelOf(NOT_A_SHOT) ? NOT_A_SHOT
+    : (LABELS.find((o) => o.label === label) || {}).key || null);
+  if (/\.json$/i.test(name) || text.trimStart().startsWith('{')) {
+    const data = JSON.parse(text);
+    if (!Array.isArray(data.shots)) throw new Error('這個 JSON 檔裡沒有擊球（shots）');
+    return data.shots.map((s) => ({ t: Number(s.t), p: s.p || null, key: s.fixed || s.key }))
+      .filter((s) => Number.isFinite(s.t) && s.key && s.key !== NOT_A_SHOT);
+  }
+  const rows = csvRows(text.replace(/^\uFEFF/, ''));
+  if (rows.length < 2) throw new Error('檔案裡沒有資料');
+  const head = rows[0].map((h) => h.trim().toLowerCase());
+  const col = (name) => head.indexOf(name);
+  const out = [];
+  for (const r of rows.slice(1)) {
+    const t = Number(r[col('time_s')]);
+    if (!Number.isFinite(t)) continue;
+    const p = col('player') >= 0 ? Number(r[col('player')]) || null : null;
+    let key = null;
+    if (col('stroke') >= 0) {
+      const [stroke, side, spin] = ['stroke', 'side', 'spin'].map((c) => (col(c) >= 0 ? (r[col(c)] || '').trim() : ''));
+      const same = LABELS.filter((o) => o.stroke === stroke && (o.side || '') === side);
+      key = (same.find((o) => (o.spin || '') === spin) || same[0] || {}).key || null;
+    } else if (col('label') >= 0) {
+      const corrected = col('corrected') >= 0 ? (r[col('corrected')] || '').trim() : '';
+      const label = (r[col('label')] || '').trim();
+      key = keyOfLabel(corrected || (label === MISSED_LABEL ? '' : label));
+    }
+    if (key && key !== NOT_A_SHOT) out.push({ t, p, key });
+  }
+  if (!out.length && rows.length > 1) throw new Error('看不懂這個檔案的欄位（要有 time_s 和 label／corrected，或 stroke、side、spin）');
+  return out;
+}
+
+// A CSV's rows (fields may be quoted, with "" for a quote).
+function csvRows(text) {
+  const rows = []; let row = []; let field = ''; let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { field += '"'; i++; } else if (c === '"') quoted = false; else field += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if (row.some((v) => v !== '')) rows.push(row);
+      row = [];
+    } else field += c;
+  }
+  row.push(field);
+  if (row.some((v) => v !== '')) rows.push(row);
+  return rows;
+}
+
+// The labels (labelsFromFile) taken as the truth: each is matched to the
+// nearest shot found within TRUTH_MATCH_S (the same player's, when there are
+// several), as the evaluation does; those not found are added as missed, the
+// shots found but not in the labels are not shots. Earlier corrections are
+// replaced. Returns how many were matched.
+const TRUTH_MATCH_S = 0.3;
+function applyLabels(truth) {
+  vid.shots = vid.shots.filter((s) => !s.added);
+  for (const s of vid.shots) s.fixed = null;
+  const several = vid.players.length > 1;
+  const used = new Set();
+  const found = vid.shots.length;
+  for (const tr of [...truth].sort((a, b) => a.t - b.t)) {
+    const own = several && tr.p && tr.p <= vid.players.length;
+    let best = -1; let bestDt = TRUTH_MATCH_S;
+    for (let i = 0; i < found; i++) {
+      const s = vid.shots[i];
+      if (used.has(i) || (own && s.p !== tr.p)) continue;
+      const dt = Math.abs(s.t - tr.t);
+      if (dt <= bestDt) { best = i; bestDt = dt; }
+    }
+    if (best >= 0) {
+      used.add(best);
+      const s = vid.shots[best];
+      s.fixed = tr.key === s.key ? null : tr.key;
+    } else {
+      vid.shots.push(addedShot(tr.t, own ? tr.p : likelyHitter(tr.t), tr.key));
+    }
+  }
+  for (let i = 0; i < found; i++) if (!used.has(i)) vid.shots[i].fixed = NOT_A_SHOT;
+  syncShots();
+  return used.size;
 }
 
 // The ball (ball.js) at t where it was followed: its path over the last half
@@ -1677,6 +1902,7 @@ function drawVideo() {
     // The shot being played: wrist path and label.
     let active = -1;
     vid.shots.forEach((row, k) => {
+      if (!row.shot) return; // added by the user: no swing known
       const f = row.shot.features;
       const fps = vid.analysed.fps;
       if (shownShot(row) && i >= f.start_frame && i <= f.end_frame + Math.round(1.2 * fps)) active = k;
@@ -1763,11 +1989,30 @@ function download(filename, text, type) {
 
 function sessionCsv(session) {
   const rows = [['#', 'time_s', 'player', 'label', 'corrected', 'ball_speed_kmh_estimate', 'score']];
-  session.shots.forEach((s, i) => rows.push([i + 1, s.t, s.p || 1, labelOf(s.key), s.fixed ? labelOf(s.fixed) : '', s.speed ?? '', s.score ?? '']));
+  session.shots.forEach((s, i) => rows.push([i + 1, s.t, s.p || 1, s.added ? MISSED_LABEL : labelOf(s.key),
+    s.fixed ? labelOf(s.fixed) : '', s.speed ?? '', s.score ?? '']));
   return `﻿${rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n')}\n`;
 }
 
 const stem = (name) => name.replace(/\.[^.]+$/, '');
+$('video-add').addEventListener('click', addMissedShot);
+$('video-labels').addEventListener('click', () => $('video-labels-file').click());
+$('video-labels-file').addEventListener('change', async () => {
+  const input = $('video-labels-file');
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file || !vid.session) return;
+  const status = $('video-labels-status');
+  status.hidden = false;
+  try {
+    const truth = labelsFromFile(file.name, await file.text());
+    const matched = applyLabels(truth);
+    status.textContent = `已載入「${file.name}」的 ${truth.length} 拍標註：對上 App 找到的 ${matched} 拍，`
+      + `其餘 ${truth.length - matched} 拍補成漏掉的球。之前在列表上的修改被標註取代。`;
+  } catch (err) {
+    status.textContent = `載入失敗：${err && err.message ? err.message : err}`;
+  }
+});
 $('video-csv').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.csv`, sessionCsv(vid.session), 'text/csv'));
 $('video-json').addEventListener('click', () => vid.session && download(`${stem(vid.session.name)}.json`, JSON.stringify(vid.session, null, 2), 'application/json'));
 

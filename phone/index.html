@@ -83,6 +83,13 @@
       <div class="card" id="video-summary"></div>
       <ol class="shot-list" id="video-shots"></ol>
       <div class="row">
+        <button id="video-add">＋ 補一拍漏掉的球</button>
+        <button id="video-labels">載入標註檔</button>
+        <input type="file" id="video-labels-file" accept=".csv,.json,text/csv,application/json" hidden>
+      </div>
+      <p class="tip" id="video-labels-status" hidden></p>
+      <div class="card accuracy" id="video-accuracy"></div>
+      <div class="row">
         <button id="video-csv">下載 CSV</button>
         <button id="video-json">下載 JSON</button>
         <button id="video-data">下載分析資料</button>
@@ -92,7 +99,9 @@
       <p class="tip">線和圓圈是 app 追蹤到的球最近半秒的軌跡（被誰打出去就是誰的顏色）；「看到球」表示那一拍是從球算的。
         右上角的球場圖（看得到整個球場時才有）：實心圓點是球員現在的位置，空心圈是擊球的位置，虛線畫到球落地的地方（黃點）。
         分析資料只有骨架和可能是球的點的座標，沒有影像，可以用來找出判斷錯的原因：下載，或上傳到「設定」裡的 GitHub 儲存庫。
-        改了判斷錯的拍之後再上傳一次，會蓋掉同一個檔案。</p>
+        改了判斷錯的拍之後再上傳一次，會蓋掉同一個檔案。
+        「＋ 補一拍漏掉的球」：先把影片停在擊球那一刻再按，會補在那個時間（多人時自動選那時候在揮拍的人，可以再改）。
+        「載入標註檔」：之前在這個 App 改好、下載的 CSV／JSON（同一段影片），重新分析之後可以直接比對準確率。</p>
     </div>
   </section>
 

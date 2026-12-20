@@ -185,6 +185,12 @@ button.big { font-size: 1.1rem; padding: 14px 22px; flex: 1; }
 .shot-list .speed, .shot-list .score { font-variant-numeric: tabular-nums; text-align: right; min-width: 3.4em; }
 .shot-list .speed small, .shot-list .score small { color: var(--muted); font-size: 0.72rem; display: block; line-height: 1; }
 .shot-list .fixed { color: var(--bad); }
+.shot-list li.added { grid-template-columns: 4.8em 1fr auto auto; }
+.shot-list .added-tag { display: block; color: var(--green-2); font-size: 0.7rem; font-weight: 700; line-height: 1.2; }
+.shot-list .player-pick { display: block; font-size: 0.7rem; font-weight: 700; border: 2px solid; border-radius: 6px; padding: 0 2px; margin-bottom: 2px; background: var(--card); max-width: 100%; }
+.shot-list .remove { margin-left: 6px; padding: 2px 8px; font-size: 0.8rem; line-height: 1.4; }
+.accuracy { font-size: 0.9rem; line-height: 1.5; }
+.accuracy div + div { margin-top: 4px; }
 
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
 .stat { background: var(--bg); border-radius: 10px; padding: 8px 10px; }
