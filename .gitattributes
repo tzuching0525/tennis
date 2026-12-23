@@ -2,3 +2,4 @@
 *.png binary
 *.jpg binary
 *.task binary
+*.onnx binary

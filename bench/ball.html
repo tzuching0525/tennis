@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>球偵測速度測試</title>
+<style>
+  body { font: 16px -apple-system, system-ui, sans-serif; margin: 16px; color: #111; background: #fff; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { margin: 6px 0; color: #444; }
+  button { font-size: 17px; padding: 10px 16px; margin: 8px 8px 8px 0; border-radius: 10px; border: 1px solid #888; background: #f2f2f2; }
+  table { border-collapse: collapse; margin: 10px 0; width: 100%; }
+  th, td { border-bottom: 1px solid #ddd; padding: 6px 4px; text-align: left; font-variant-numeric: tabular-nums; }
+  #status { font-weight: 600; margin: 8px 0; }
+  #info { font-size: 13px; color: #666; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>球偵測速度測試</h1>
+<p>測新的球偵測模型在這支手機上每張畫面要多久。測試時請保持畫面開著，大約 1–3 分鐘。第一次會下載約 30 MB 的執行程式。</p>
+<button id="start">開始測試</button>
+<button id="copy" disabled>複製結果</button>
+<div id="status">尚未開始</div>
+<table>
+  <thead><tr><th>方式</th><th>畫面大小</th><th>中位數</th><th>最快</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div id="info"></div>
+<script type="module">
+// The ball net: trained on RacketVision (MIT licence) tennis broadcast clips; ONNX Runtime Web runs it.
+const ORT_VERSION = '1.31.1';
+const ORT_DIST = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
+const MODEL_URL = 'ball-net.onnx';
+// width x height, each divisible by 16: landscape and portrait at 640 and 960 on the long side
+const SIZES = [[640, 368], [368, 640], [960, 544], [544, 960]];
+const $ = (id) => document.getElementById(id);
+const lines = [];
+const status = (s) => { $('status').textContent = s; };
+const row = (ep, w, h, med, min) => {
+  const tr = document.createElement('tr');
+  for (const v of [ep, `${w}×${h}`, med, min]) {
+    const td = document.createElement('td');
+    td.textContent = v;
+    tr.append(td);
+  }
+  $('rows').append(tr);
+  lines.push(`${ep} ${w}x${h}: ${med} (min ${min})`);
+};
+const ms = (v) => `${v.toFixed(0)} ms`;
+const median = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+
+async function deviceInfo() {
+  const out = [`UA: ${navigator.userAgent}`, `ORT ${ORT_VERSION}`, `WebGPU: ${'gpu' in navigator ? 'yes' : 'no'}`];
+  if ('gpu' in navigator) {
+    try {
+      const a = await navigator.gpu.requestAdapter();
+      const info = a && (a.info || (a.requestAdapterInfo && await a.requestAdapterInfo()));
+      out.push(a ? `GPU: ${info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' / ') : '?'}; f16 ${a.features.has('shader-f16')}` : 'GPU: no adapter');
+    } catch (e) { out.push(`GPU: ${e}`); }
+  }
+  return out;
+}
+
+async function bench(ort, model, ep) {
+  const t0 = performance.now();
+  let session;
+  try {
+    session = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: 'all' });
+  } catch (e) {
+    row(ep, '-', '-', '無法使用', String(e).slice(0, 80));
+    return;
+  }
+  lines.push(`${ep} load ${ms(performance.now() - t0)}`);
+  const input = session.inputNames[0];
+  for (const [w, h] of SIZES) {
+    status(`${ep}：${w}×${h} 測試中…`);
+    const data = new Float32Array(12 * w * h);
+    for (let i = 0; i < data.length; i++) data[i] = (i * 2654435761 % 256);
+    const feeds = { [input]: new ort.Tensor('float32', data, [1, 12, h, w]) };
+    const times = [];
+    let shape = '';
+    const warm = ep === 'wasm' ? 1 : 3;
+    const runs = ep === 'wasm' ? 4 : 15;
+    try {
+      for (let k = 0; k < warm + runs; k++) {
+        const s = performance.now();
+        const out = await session.run(feeds);
+        const o = out[session.outputNames[0]];
+        o.data; // read back: as the app would
+        if (k >= warm) times.push(performance.now() - s);
+        shape = o.dims.join('x');
+        if (ep === 'wasm' && times.length && times[0] > 3000) break;
+      }
+    } catch (e) {
+      row(ep, w, h, '失敗', String(e).slice(0, 80));
+      continue;
+    }
+    row(ep, w, h, ms(median(times)), ms(Math.min(...times)));
+    lines.push(`  out ${shape}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await session.release?.();
+}
+
+async function run() {
+  $('start').disabled = true;
+  $('rows').textContent = '';
+  lines.length = 0;
+  const info = await deviceInfo();
+  $('info').textContent = info.join(' | ');
+  try {
+    status('下載執行程式…');
+    const ort = await import(`${ORT_DIST}ort.webgpu.min.mjs`);
+    ort.env.wasm.wasmPaths = ORT_DIST;
+    ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+    status('下載模型…');
+    const model = new Uint8Array(await (await fetch(MODEL_URL)).arrayBuffer());
+    if ('gpu' in navigator) await bench(ort, model, 'webgpu');
+    else row('webgpu', '-', '-', '這支手機不支援', '');
+    await bench(ort, model, 'wasm');
+    status('完成，請按「複製結果」貼給 Claude');
+  } catch (e) {
+    status(`錯誤：${e}`);
+    lines.push(`error ${e}`);
+  }
+  lines.push(...info);
+  document.title = 'done';
+  $('copy').disabled = false;
+  $('start').disabled = false;
+}
+
+$('start').onclick = run;
+$('copy').onclick = async () => {
+  const text = lines.join('\n');
+  try { await navigator.clipboard.writeText(text); status('已複製'); } catch { prompt('複製下面的文字', text); }
+};
+window.__results = () => lines.join('\n');
+if (location.search.includes('auto')) run();
+</script>
+</body>
+</html>
