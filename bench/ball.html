@@ -17,7 +17,7 @@
 </head>
 <body>
 <h1>球偵測速度測試</h1>
-<p>測新的球偵測模型在這支手機上每張畫面要多久。測試時請保持畫面開著，大約 1–3 分鐘。第一次會下載約 30 MB 的執行程式。</p>
+<p>測新的球偵測模型在這支手機上每張畫面要多久。測試時請保持畫面開著，大約 1–3 分鐘。第一次會下載約 30 MB 的執行程式。某一項出錯時會顯示在表格裡，其他項目會繼續測。</p>
 <button id="start">開始測試</button>
 <button id="copy" disabled>複製結果</button>
 <div id="status">尚未開始</div>
@@ -30,9 +30,11 @@
 // The ball net: trained on RacketVision (MIT licence) tennis broadcast clips; ONNX Runtime Web runs it.
 const ORT_VERSION = '1.31.1';
 const ORT_DIST = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
-const MODEL_URL = 'ball-net.onnx';
-// width x height, each divisible by 16: landscape and portrait at 640 and 960 on the long side
-const SIZES = [[640, 368], [368, 640], [960, 544], [544, 960]];
+// The same net in 32-bit floats, and (if present) with 16-bit weights and arithmetic inside (input and
+// output still 32-bit). 960 wide is left out: the iPhone test failed there.
+const MODELS = [['f32', 'ball-net.onnx'], ['f16', 'ball-net-f16.onnx']];
+// width x height, each divisible by 16: landscape and portrait at 640 and 480 on the long side
+const SIZES = [[640, 368], [368, 640], [480, 272], [272, 480]];
 const $ = (id) => document.getElementById(id);
 const lines = [];
 const status = (s) => { $('status').textContent = s; };
@@ -61,26 +63,28 @@ async function deviceInfo() {
   return out;
 }
 
-async function bench(ort, model, ep) {
+async function bench(ort, model, ep, kind, sizes) {
   const t0 = performance.now();
   let session;
+  ep = `${ep} ${kind}`;
   try {
-    session = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: 'all' });
+    session = await ort.InferenceSession.create(model, { executionProviders: [ep.split(' ')[0]], graphOptimizationLevel: 'all' });
   } catch (e) {
     row(ep, '-', '-', '無法使用', String(e).slice(0, 80));
     return;
   }
   lines.push(`${ep} load ${ms(performance.now() - t0)}`);
   const input = session.inputNames[0];
-  for (const [w, h] of SIZES) {
+  for (const [w, h] of sizes) {
     status(`${ep}：${w}×${h} 測試中…`);
     const data = new Float32Array(12 * w * h);
     for (let i = 0; i < data.length; i++) data[i] = (i * 2654435761 % 256);
     const feeds = { [input]: new ort.Tensor('float32', data, [1, 12, h, w]) };
     const times = [];
     let shape = '';
-    const warm = ep === 'wasm' ? 1 : 3;
-    const runs = ep === 'wasm' ? 4 : 15;
+    const wasm = ep.startsWith('wasm');
+    const warm = wasm ? 1 : 3;
+    const runs = wasm ? 4 : 15;
     try {
       for (let k = 0; k < warm + runs; k++) {
         const s = performance.now();
@@ -89,7 +93,7 @@ async function bench(ort, model, ep) {
         o.data; // read back: as the app would
         if (k >= warm) times.push(performance.now() - s);
         shape = o.dims.join('x');
-        if (ep === 'wasm' && times.length && times[0] > 3000) break;
+        if (wasm && times.length && times[0] > 3000) break;
       }
     } catch (e) {
       row(ep, w, h, '失敗', String(e).slice(0, 80));
@@ -99,7 +103,7 @@ async function bench(ort, model, ep) {
     lines.push(`  out ${shape}`);
     await new Promise((r) => setTimeout(r, 50));
   }
-  await session.release?.();
+  try { await session.release?.(); } catch (e) { lines.push(`release ${e}`); }
 }
 
 async function run() {
@@ -114,10 +118,16 @@ async function run() {
     ort.env.wasm.wasmPaths = ORT_DIST;
     ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
     status('下載模型…');
-    const model = new Uint8Array(await (await fetch(MODEL_URL)).arrayBuffer());
-    if ('gpu' in navigator) await bench(ort, model, 'webgpu');
-    else row('webgpu', '-', '-', '這支手機不支援', '');
-    await bench(ort, model, 'wasm');
+    const models = [];
+    for (const [kind, url] of MODELS) {
+      const r = await fetch(url);
+      if (r.ok) models.push([kind, new Uint8Array(await r.arrayBuffer())]);
+    }
+    for (const [kind, model] of models) {
+      if ('gpu' in navigator) await bench(ort, model, 'webgpu', kind, SIZES);
+      else if (kind === 'f32') row('webgpu', '-', '-', '這支手機不支援', '');
+    }
+    await bench(ort, models[0][1], 'wasm', 'f32', SIZES.slice(0, 1).concat(SIZES.slice(2, 3)));
     status('完成，請按「複製結果」貼給 Claude');
   } catch (e) {
     status(`錯誤：${e}`);
