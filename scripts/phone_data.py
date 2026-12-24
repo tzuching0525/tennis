@@ -81,6 +81,7 @@ def load(path: Path, player: int = 1) -> tuple[PoseSequence, list[ball.BallFrame
             w0 = arr(wa, 3)
             world[i, index] = w0 if u == 0 else w0 + (arr(b[2], 3) - w0) * u
     seq = PoseSequence(kp, fps, data["width"], data["height"], world=world)
+    seq.ball_net = data.get("ball_finder") == "net"  # the ball net's balls (version 17 on)
     balls = None
     if data.get("version", 1) >= 3 and data.get("balls") is not None:
         balls = [

@@ -404,7 +404,7 @@ function torsoOf(kp) {
 
 // ball._Poses: everyone's pose at a time, the nearest frame within
 // POSE_WITHIN_S with a torso and a wrist (null if there is none).
-class Poses {
+export class Poses {
   constructor(people) {
     this.people = people;
     this.cache = new Map();

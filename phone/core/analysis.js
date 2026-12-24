@@ -1,6 +1,6 @@
 // Stroke analysis from a pose sequence: a port of the Python package
 // (src/tennis_ai: pose.clean_pose, swing.*, classify.*, learned.*, pipeline.analyze;
-// sound.py is in sound.js, ball.py in ball.js).
+// sound.py is in sound.js, ball.py in ball.js, ball_path.py in ball-path.js).
 // Keep the two in step: tests/test_phone.py runs both on the same poses and
 // compares the shots.
 //
@@ -12,6 +12,7 @@
 
 import { MODEL } from './learned-model.js';
 import { AWAY_SPEED, ONE_AT_A_TIME_S, OVER_AND_BACK_S, Rally } from './ball.js';
+import { ballX, shots as ballPathShots } from './ball-path.js';
 import { atContact, soundDelay } from './sound.js';
 
 export const LANDMARKS = {
@@ -1285,10 +1286,11 @@ export function analyze(seq, cfg = DEFAULT_CONFIG, options = {}) {
 // swing. Returns { results, hits }: hits are who sent the ball away, when
 // (those that count; null without the ball).
 export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
-  const { balls, ...rest } = options;
+  const { balls, ballNet, ...rest } = options;
   const far = farSide(people.map(usualPlace));
   const byMotion = people.map((seq, k) => analyze(seq, cfg, { ...rest, hits: null, far: far[k] }));
   if (!balls || !cfg.use_ball) return { results: oneHit(byMotion, cfg), hits: null };
+  if (ballNet) return byBallPath(people, cfg, rest, far, byMotion, balls);
   const mine = byMotion.map((r) => r.shots.map((s) => s.time_s));
   const rally = new Rally(balls, people);
   const { hits: found, withSwing } = countedHits(rally.hits(), mine, cfg);
@@ -1320,6 +1322,44 @@ export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
     ball: check,
   }));
   return { results, hits: found };
+}
+
+// pipeline._by_ball_path: analyzePeople with the ball net's frames (options.
+// ballNet): the swings checked against the ball's path (ball-path.js); the
+// other side's hits it adds are ball.back (only counted, like those of the
+// opponent nobody followed). Also returns hits: [{ t, person, track (or
+// null) }] of the shots kept, and tracks: the ball's path (its tracks), for showing.
+function byBallPath(people, cfg, rest, far, byMotion, balls) {
+  const swings = oneHit(byMotion, cfg).map((r) => r.shots.map((s) => s.time_s));
+  const { width, height } = people[0];
+  const { kept, added, pts, tracks } = ballPathShots(swings, far, balls, people, width, height);
+  const times = pts.map((p) => p[0]);
+  const seen = kept.filter((h) => h[2]).length;
+  const check = {
+    hits: seen,
+    swings: together(swings.flat(), ONE_AT_A_TIME_S).length,
+    with_swing: 1,
+    used: true,
+    finder: 'net',
+    kept: kept.length,
+    back: added.map((a) => a[0]),
+  };
+  const results = people.map((seq, k) => {
+    const mine = kept.filter((h) => h[1] === k);
+    return {
+      ...analyze(seq, cfg, {
+        ...rest,
+        hits: mine.map((h) => h[0]),
+        hitX: mine.map((h) => (h[2] ? ballX(pts, times, h[0]) : NaN)),
+        others: [...kept.filter((h) => h[1] !== k).map((h) => h[0]), ...check.back],
+        far: far[k],
+      }),
+      ball: check,
+    };
+  });
+  // (A hit's track: the one the ball left on, when it was seen at the hand.)
+  const leftOn = (t) => tracks.find((tr) => tr[tr.length - 1][0] >= t && tr[0][0] <= t + 0.3) || null;
+  return { results, hits: kept.map((h) => ({ t: h[0], person: h[1], track: h[2] ? leftOn(h[0]) : null })), tracks };
 }
 
 // pipeline.came_back: when someone not followed sent the ball back, to the

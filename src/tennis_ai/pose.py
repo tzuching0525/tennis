@@ -60,6 +60,7 @@ class PoseSequence:
     visibility: np.ndarray | None = None  # (T, 33), 0..1
     world: np.ndarray | None = None  # (T, 33, 3) metres
     balls: list | None = None  # ball.BallFrame of the analysed frames, when looked for
+    ball_net: bool = False  # the balls are the trained ball net's (the phone app's), see ball_path
 
     def __post_init__(self) -> None:
         self.keypoints = np.asarray(self.keypoints, dtype=np.float64)

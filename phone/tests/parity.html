@@ -245,10 +245,11 @@ function checkBallPeople(cases) {
   const failures = [];
   for (const c of cases) {
     const cfg = { ...DEFAULT_CONFIG, ...c.config };
-    const { results, hits } = analyzePeople(c.people.map(toSequence), cfg, { balls: c.balls });
+    const { results, hits } = analyzePeople(c.people.map(toSequence), cfg, { balls: c.balls, ballNet: !!c.ball_net });
     const problems = results.flatMap((r, k) => compare({ expected: c.expected.people[k] }, r).map((p) => `person ${k}: ${p}`));
     const raw = c.expected.raw ? ballHits(c.balls, c.people.map(toSequence)) : null;
-    for (const [what, want, got] of [['hits', c.expected.hits, hits], ['raw', c.expected.raw, raw]]) {
+    // (With the ball net's frames the shots and the ball check say it all.)
+    for (const [what, want, got] of c.ball_net ? [] : [['hits', c.expected.hits, hits], ['raw', c.expected.raw, raw]]) {
       const gotHits = got && got.map((h) => ({ t: h.t, person: h.person, reach: h.reach, track: h.track.length, size: h.size }));
       if (!want !== !gotHits || (want && (want.length !== gotHits.length
         || want.some((h, k) => h.person !== gotHits[k].person || h.track !== gotHits[k].track

@@ -32,7 +32,7 @@ const ORT_VERSION = '1.31.1';
 const ORT_DIST = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
 // The same net in 32-bit floats, and (if present) with 16-bit weights and arithmetic inside (input and
 // output still 32-bit). 960 wide is left out: the iPhone test failed there.
-const MODELS = [['f32', 'ball-net.onnx'], ['f16', 'ball-net-f16.onnx']];
+const MODELS = [['f32', '../phone/core/ball-net.onnx'], ['f16', '../phone/core/ball-net-f16.onnx']]; // the app's
 // width x height, each divisible by 16: landscape and portrait at 640 and 480 on the long side
 const SIZES = [[640, 368], [368, 640], [480, 272], [272, 480]];
 const $ = (id) => document.getElementById(id);

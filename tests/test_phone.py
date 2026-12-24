@@ -195,15 +195,17 @@ def people_case(
     people: list[PoseSequence],
     cfg: AnalysisConfig,
     balls: list[ball.BallFrame] | None,
+    ball_net: bool = False,
 ) -> dict:
     """Several people on court and the ball frames, with what analyze_people
     makes of them (the hits that count, ball.hits and counted_hits, and all
-    of ball.hits)."""
+    of ball.hits; with ball_net, the frames are the ball net's: ball_path)."""
     people = [PoseSequence(p.keypoints, p.fps, p.width, p.height, world=p.world) for p in people]
     people[0].balls = balls
+    people[0].ball_net = ball_net
     results = analyze_people(people, cfg)
     found = raw = None
-    if balls is not None and cfg.use_ball:
+    if balls is not None and cfg.use_ball and not ball_net:
         swings = [[s.time_s for s in analyze(p, cfg).shots] for p in people]
         raw = ball.hits(balls, people)
         found = counted_hits(raw, swings, cfg)[0]
@@ -221,6 +223,7 @@ def people_case(
             "name": name,
             "people": [_pose_json(p) for p in people],
             "balls": _frames_json(balls),
+            "ball_net": ball_net,
             "config": _config_json(cfg),
             "expected": {
                 "people": [_expected(r) for r in results],
@@ -693,6 +696,14 @@ def _ball_people_cases() -> list[dict]:
         people_case(
             "toss-in-pieces-low", [serving(False)], cfg, toss_in_pieces(serving(False), 8.0)
         ),
+        # The ball net's frames (the phone app's): the swings checked against the ball's path.
+        people_case("net-two-people", [near, far], cfg, both, ball_net=True),
+        people_case("net-two-people-far", [near, small], cfg, rally, ball_net=True),
+        people_case("net-gaps", [near, far], cfg, gaps, ball_net=True),
+        people_case("net-few", [near, far], cfg, few, ball_net=True),
+        people_case("net-passing", [near, far], cfg, plus(both, 1.0), ball_net=True),
+        people_case("net-one-side", [near], cfg, frames, ball_net=True),
+        people_case("net-hit-away", [near], cfg, away, ball_net=True),
     ]
 
 
@@ -1080,6 +1091,13 @@ def test_phone_matches_python(tmp_path):
         for c in ball_people
         if c["expected"]["people"][0]["ball"]
     )
+    # With the ball net's frames: the swings counted where the ball left the
+    # hand; the other side's hits added between two of one side's, only where
+    # the ball was followed in between (hardly at all when it was seen once).
+    net = {c["name"]: c["expected"]["people"][0]["ball"] for c in ball_people if c["ball_net"]}
+    assert len(net) == 7 and all(b["used"] and b["finder"] == "net" for b in net.values())
+    assert net["net-two-people"]["hits"] == 12 and net["net-two-people-far"]["back"] == []
+    assert len(net["net-one-side"]["back"]) == 10 and len(net["net-few"]["back"]) <= 1
     serves = next(c for c in ball_people if c["name"] == "serve-practice")
     assert [s["stroke"] for s in serves["expected"]["people"][0]["shots"]] == ["serve"] * 3
     flags = [s["ball_seen"] for c in cases for s in c["expected"]["shots"]]

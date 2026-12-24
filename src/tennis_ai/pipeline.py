@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from . import ball, learned, sound
+from . import ball, ball_path, learned, sound
 from .classify import StrokeClass, classify_swing, shot_label
 from .config import AnalysisConfig
 from .pose import LANDMARKS, PoseSequence, clean_pose
@@ -316,6 +316,8 @@ def analyze_people(
     frames = next((seq.balls for seq in people if seq.balls is not None), None)
     if frames is None or not cfg.use_ball:
         return _one_hit(by_motion, cfg)
+    if any(seq.ball_net for seq in people):
+        return _by_ball_path(people, cfg, impacts, far, by_motion, frames)
     mine = [[s.time_s for s in a.shots] for a in by_motion]
     rally = ball.Rally(frames, people)
     found, with_swing = counted_hits(rally.hits(), mine, cfg)
@@ -358,6 +360,42 @@ def analyze_people(
         )
         for k, seq in enumerate(people)
     ]
+
+
+def _by_ball_path(
+    people: list[PoseSequence],
+    cfg: AnalysisConfig,
+    impacts: list[sound.Impact] | None,
+    far: list[bool],
+    by_motion: list[Analysis],
+    frames: list,
+) -> list[Analysis]:
+    """analyze_people with the ball net's frames: the swings checked against
+    the ball's path (ball_path.shots); the other side's hits it adds are
+    .ball["back"] (only counted, like those of the opponent nobody followed)."""
+    swings = [[s.time_s for s in a.shots] for a in _one_hit(by_motion, cfg)]
+    width, height = people[0].width, people[0].height
+    kept, added, pts = ball_path.shots(swings, far, frames, people, width, height)
+    times = np.array([p[0] for p in pts])
+    seen = sum(1 for h in kept if h[2])
+    check = {
+        "hits": seen,
+        "swings": len(_together([t for m in swings for t in m], ball.ONE_AT_A_TIME_S)),
+        "with_swing": 1.0,
+        "used": True,
+        "finder": "net",
+        "kept": len(kept),
+        "back": [t for t, _ in added],
+    }
+    out = []
+    for k, seq in enumerate(people):
+        mine = [h for h in kept if h[1] == k]
+        hit_x = [ball_path.ball_x(pts, times, h[0]) if h[2] else math.nan for h in mine]
+        others = [h[0] for h in kept if h[1] != k] + check["back"]
+        mine_t = [h[0] for h in mine]
+        result = analyze(seq, cfg, impacts, mine_t, others, far[k], hit_x)
+        out.append(replace(result, ball=check))
+    return out
 
 
 def ball_x_at(track: tuple, t: float) -> float:
