@@ -669,6 +669,20 @@ def _ball_people_cases() -> list[dict]:
     c = [s.time_s for s in analyze(small, AnalysisConfig()).shots]
     sent = make_ball_frames(small, c[1::2], leave_torso_per_s=20.0)
     rally = [ball.BallFrame(f.t, f.blobs + g.blobs) for f, g in zip(frames, sent, strict=False)]
+    # For the ball net: the near player's ball leaving as fast as the far one's
+    # (a real ball gets away from the follow-through at once).
+    quick = make_ball_frames(
+        near, a[::2], still=[(80.0, 60.0), (1200.0, 650.0)], leave_torso_per_s=20.0
+    )
+    quick_both = [
+        ball.BallFrame(f.t, f.blobs + g.blobs) for f, g in zip(quick, other, strict=False)
+    ]
+    quick_gaps = [f for k, f in enumerate(quick_both) if k % 4 != 2]
+    quick_rally = [
+        ball.BallFrame(f.t, f.blobs + g.blobs) for f, g in zip(quick, sent, strict=False)
+    ]
+    # The ball followed for the first hits only: then the players walk about.
+    then_none = [f if f.t < 11.0 else ball.BallFrame(f.t, ()) for f in quick_both]
 
     def plus(frames, area):
         return [
@@ -697,13 +711,14 @@ def _ball_people_cases() -> list[dict]:
             "toss-in-pieces-low", [serving(False)], cfg, toss_in_pieces(serving(False), 8.0)
         ),
         # The ball net's frames (the phone app's): the swings checked against the ball's path.
-        people_case("net-two-people", [near, far], cfg, both, ball_net=True),
-        people_case("net-two-people-far", [near, small], cfg, rally, ball_net=True),
-        people_case("net-gaps", [near, far], cfg, gaps, ball_net=True),
+        people_case("net-two-people", [near, far], cfg, quick_both, ball_net=True),
+        people_case("net-two-people-far", [near, small], cfg, quick_rally, ball_net=True),
+        people_case("net-gaps", [near, far], cfg, quick_gaps, ball_net=True),
         people_case("net-few", [near, far], cfg, few, ball_net=True),
-        people_case("net-passing", [near, far], cfg, plus(both, 1.0), ball_net=True),
-        people_case("net-one-side", [near], cfg, frames, ball_net=True),
+        people_case("net-passing", [near, far], cfg, plus(quick_both, 1.0), ball_net=True),
+        people_case("net-one-side", [near], cfg, quick, ball_net=True),
         people_case("net-hit-away", [near], cfg, away, ball_net=True),
+        people_case("net-rally-then-none", [near, far], cfg, then_none, ball_net=True),
     ]
 
 
@@ -1091,13 +1106,17 @@ def test_phone_matches_python(tmp_path):
         for c in ball_people
         if c["expected"]["people"][0]["ball"]
     )
-    # With the ball net's frames: the swings counted where the ball left the
+    # With the ball net's frames: the swings confirmed where the ball left the
     # hand; the other side's hits added between two of one side's, only where
     # the ball was followed in between (hardly at all when it was seen once).
     net = {c["name"]: c["expected"]["people"][0]["ball"] for c in ball_people if c["ball_net"]}
-    assert len(net) == 7 and all(b["used"] and b["finder"] == "net" for b in net.values())
-    assert net["net-two-people"]["hits"] == 12 and net["net-two-people-far"]["back"] == []
-    assert len(net["net-one-side"]["back"]) == 10 and len(net["net-few"]["back"]) <= 1
+    assert len(net) == 8 and all(b["used"] and b["finder"] == "net" for b in net.values())
+    assert net["net-two-people"]["kept"] == 12 and net["net-two-people"]["hits"] == 12
+    assert net["net-two-people-far"]["back"] == []
+    # Swings with the ball nowhere seen: counted near the rally's hits only.
+    assert net["net-rally-then-none"]["kept"] == 5
+    # (one of the ten gaps has too little of the ball in it: the hit timed early)
+    assert 9 <= len(net["net-one-side"]["back"]) <= 10 and len(net["net-few"]["back"]) <= 1
     serves = next(c for c in ball_people if c["name"] == "serve-practice")
     assert [s["stroke"] for s in serves["expected"]["people"][0]["shots"]] == ["serve"] * 3
     flags = [s["ball_seen"] for c in cases for s in c["expected"]["shots"]]

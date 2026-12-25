@@ -114,6 +114,7 @@ def page_result(
             browser,
             "--headless=new",
             "--disable-gpu",
+            "--mute-audio",
             "--no-first-run",
             "--disable-sync",
             f"--remote-debugging-port={port}",

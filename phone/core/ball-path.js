@@ -6,11 +6,15 @@
 // that holds the most (the ball in play).
 //
 // The shots: the swings the motion found, each checked against the path:
-// kept when the ball is at the swinger's hand then (its time moved to when
-// the ball left the hand fastest), or when the path is nowhere near (the ball
-// not followed then); left out when the ball is seen then, never at the hand.
-// Of two people's swings this close, the one with the ball at the hand is
-// kept (both: the near one). In a rally, two hits in a row by one side mean
+// kept when the ball is at the swinger's hand then and leaves it (its time
+// moved to when the ball left the hand fastest: confirmed), or, not
+// confirmed, when the ball is at the hand but not seen leaving or the path is
+// nowhere near (the ball not followed then); left out when the ball is seen
+// then, never at the hand. Of two people's swings this close, the confirmed
+// one is kept (both: the near one). A swing not confirmed counts only within
+// RALLY_S of a confirmed hit (out of a rally the players walk, pick balls up,
+// hold one), unless the net confirms almost none of the swings (it does not
+// see this video's ball: the motion decides). In a rally, two hits in a row by one side mean
 // the other side hit once in between: that hit is added, at the sharpest
 // turn of the ball's path in the middle of the interval, when the ball was
 // followed in between.
@@ -37,6 +41,7 @@ const LEAVE_S = 0.35;
 const LEAVE_GAP = 1.0;
 const SPEED_S = 0.2;
 const ONE_S = 0.35;
+const CONFIRMED_SHARE = 0.1;
 export const RALLY_S = 4.0;
 const OVER_AND_BACK_S = 0.8;
 const INFER_MIN_PTS = 5;
@@ -234,11 +239,15 @@ export function shots(swings, far, frames, people, width, height) {
   const times = pts.map((p) => p[0]);
   const poses = new Poses(people);
   const found = [];
+  let confirmed = 0;
   swings.forEach((ts, k) => {
     for (const t of ts) {
       const ev = evidence(times, pts, poses, k, t);
-      if (ev === 'hand') found.push([retime(times, pts, poses, k, t) || t, k, true]);
-      else if (ev === 'lost') found.push([t, k, false]);
+      const leftAt = ev === 'hand' ? retime(times, pts, poses, k, t) : null;
+      if (leftAt !== null) {
+        confirmed++;
+        found.push([leftAt, k, true]);
+      } else if (ev === 'hand' || ev === 'lost') found.push([t, k, false]);
     }
   });
   found.sort(byTime);
@@ -249,10 +258,16 @@ export function shots(swings, far, frames, people, width, height) {
     if ((!kept[i][2] && h[2]) || (kept[i][2] && h[2] && !far[h[1]] && far[kept[i][1]])) kept[i] = h;
   }
   kept.sort(byTime);
+  const swung = swings.reduce((n, ts) => n + ts.length, 0);
+  let shown = kept;
+  if (swung && confirmed >= CONFIRMED_SHARE * swung) {
+    const hits = kept.filter((h) => h[2]).map((h) => h[0]);
+    shown = kept.filter((h) => h[2] || hits.some((c) => Math.abs(h[0] - c) <= RALLY_S));
+  }
   const side = far.map((f) => (f ? 'far' : 'near'));
   const added = [];
   let rally = [];
-  for (const h of [...kept, null]) {
+  for (const h of [...shown, null]) {
     if (rally.length && (h === null || h[0] - rally[rally.length - 1][0] > RALLY_S)) {
       for (let i = 1; i < rally.length; i++) {
         const x = rally[i - 1]; const y = rally[i];
@@ -266,7 +281,7 @@ export function shots(swings, far, frames, people, width, height) {
     if (h !== null) rally.push(h);
   }
   added.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-  return { kept, added, pts, tracks: trs };
+  return { kept: shown, added, pts, tracks: trs };
 }
 
 // The times to look for the ball in (with the net): around each swing (the

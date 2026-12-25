@@ -19,7 +19,7 @@ import { openFrames } from './core/mp4.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
-export const APP_VERSION = '17'; // sw.js VERSION ends with it
+export const APP_VERSION = '18'; // sw.js VERSION ends with it
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 

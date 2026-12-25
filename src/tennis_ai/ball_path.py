@@ -7,11 +7,15 @@ balls lying or rolling, the set of tracks not overlapping in time that holds
 the most (the ball in play).
 
 The shots: the swings the motion found, each checked against the path: kept
-when the ball is at the swinger's hand then (its time moved to when the ball
-left the hand fastest), or when the path is nowhere near (the ball not
-followed then); left out when the ball is seen then, never at the hand. Of
-two people's swings this close, the one with the ball at the hand is kept
-(both: the near one, a far player only looks to be where the ball is). In a
+when the ball is at the swinger's hand then and leaves it (its time moved to
+when the ball left the hand fastest: confirmed), or, not confirmed, when the
+ball is at the hand but not seen leaving or the path is nowhere near (the
+ball not followed then); left out when the ball is seen then, never at the
+hand. Of two people's swings this close, the confirmed one is kept (both:
+the near one, a far player only looks to be where the ball is). A swing not
+confirmed counts only within RALLY_S of a confirmed hit (out of a rally the
+players walk, pick balls up, hold one), unless the net confirms almost none
+of the swings (it does not see this video's ball: the motion decides). In a
 rally, two hits in a row by one side mean the other side hit once in between:
 that hit is added, at the sharpest turn of the ball's path in the middle of
 the interval (the far side's player is often too small to see swing), when the ball was
@@ -58,6 +62,7 @@ LEAVE_S = 0.35
 LEAVE_GAP = 1.0
 SPEED_S = 0.2
 ONE_S = 0.35  # one hit at a time
+CONFIRMED_SHARE = 0.1  # the net sees this video's ball: it confirms this share of the swings
 RALLY_S = 4.0  # hits this close: one rally
 OVER_AND_BACK_S = 0.8  # the ball goes over and comes back no sooner
 INFER_MIN_PTS = 5  # ... only with this many points of the ball's path in between (it was followed)
@@ -265,18 +270,21 @@ def shots(
     height: int,
 ) -> tuple[list[tuple[float, int, bool]], list[tuple[float, str]], list[Point]]:
     """swings[k]: the times person k swung (the motion's shots). Returns the
-    shots kept ((t, person, the ball seen at their hand) in time order), the
+    shots kept ((t, person, confirmed: the ball seen leaving their hand) in time order), the
     other side's hits added ((t, 'near' | 'far')), and the ball's path."""
     pts = path(frames, width, height)
     times = np.array([p[0] for p in pts])
     poses = ball._Poses(people)
     found = []
+    confirmed = 0
     for k, ts in enumerate(swings):
         for t in ts:
             ev = evidence(times, pts, poses, k, t)
-            if ev == "hand":
-                found.append((retime(times, pts, poses, k, t) or t, k, True))
-            elif ev == "lost":
+            left_at = retime(times, pts, poses, k, t) if ev == "hand" else None
+            if left_at is not None:
+                confirmed += 1
+                found.append((left_at, k, True))
+            elif ev in ("hand", "lost"):
                 found.append((t, k, False))
     found.sort()
     kept: list[tuple[float, int, bool]] = []
@@ -289,6 +297,10 @@ def shots(
         if (not kept[i][2] and h[2]) or (kept[i][2] and h[2] and not far[h[1]] and far[kept[i][1]]):
             kept[i] = h
     kept.sort()
+    swung = sum(len(ts) for ts in swings)
+    if swung and confirmed >= CONFIRMED_SHARE * swung:
+        hits = [h[0] for h in kept if h[2]]
+        kept = [h for h in kept if h[2] or any(abs(h[0] - c) <= RALLY_S for c in hits)]
     side = ["far" if f else "near" for f in far]
     added = []
     rally: list[tuple[float, int, bool]] = []

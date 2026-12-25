@@ -6,7 +6,7 @@
 // first use, then served from the phone (they are large and their URLs are
 // versioned).
 
-const VERSION = 'tennis-phone-v17'; // app.js APP_VERSION is the number
+const VERSION = 'tennis-phone-v18'; // app.js APP_VERSION is the number
 const APP_FILES = [
   './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest',
   'core/analysis.js', 'core/learned-model.js', 'core/live.js', 'core/pose-engine.js', 'core/scoring.js',
