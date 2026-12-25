@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>recording</title>
+</head>
+<body>
+<!-- Live mode's recording (core/recording.js) as the browser makes it: a
+     picture drawn frame after frame (a disc moving over a still background,
+     the frame's number in small squares) recorded with MediaRecorder, a
+     signature taken of each frame as it is drawn, the recording decoded
+     (core/mp4.js) and lined up with them. Used by tests/test_phone_recording.py. -->
+<pre id="report">running</pre>
+<script type="module">
+import { openFrames } from '../core/mp4.js';
+import { alignedOrigin, signature } from '../core/recording.js';
+
+const W = 320;
+const H = 180;
+const BITS = 10;
+const report = {};
+
+function draw(g, k) {
+  const sky = g.createLinearGradient(0, 0, W, H);
+  sky.addColorStop(0, '#2a6'); sky.addColorStop(1, '#c83');
+  g.fillStyle = sky;
+  g.fillRect(0, 0, W, H);
+  g.fillStyle = '#333';
+  g.fillRect(40, 120, 240, 8);
+  g.fillStyle = '#fff';
+  g.beginPath();
+  g.arc(30 + ((k * 6) % 260), 90 + 30 * Math.sin(k / 9), 22, 0, 2 * Math.PI);
+  g.fill();
+  // the frame's number: BITS squares along the bottom, white for 1
+  for (let b = 0; b < BITS; b++) {
+    g.fillStyle = (k >> b) & 1 ? '#fff' : '#000';
+    g.fillRect(4 + 10 * b, H - 12, 8, 8);
+  }
+}
+
+function numberOf(canvas) {
+  const d = canvas.getContext('2d').getImageData(0, 0, W, H).data;
+  let k = 0;
+  for (let b = 0; b < BITS; b++) {
+    const i = 4 * ((H - 8) * W + 8 + 10 * b);
+    if (d[i] + d[i + 1] + d[i + 2] > 3 * 128) k |= 1 << b;
+  }
+  return k;
+}
+
+try {
+  const type = ['video/mp4;codecs=avc1', 'video/mp4'].find((t) => MediaRecorder.isTypeSupported(t));
+  if (!type) throw new Error('no MP4 recording here');
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const g = canvas.getContext('2d');
+  draw(g, 0);
+  const rec = new MediaRecorder(canvas.captureStream(30), { mimeType: type, videoBitsPerSecond: 2e6 });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  let origin0 = performance.now() / 1000;
+  rec.onstart = () => { origin0 = performance.now() / 1000; };
+  const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+  rec.start(500);
+  const sigs = [];
+  const drawn = [];
+  for (let k = 1; k <= 150; k++) {
+    await new Promise((resolve) => { setTimeout(resolve, 1000 / 30); });
+    draw(g, k);
+    const t = performance.now() / 1000;
+    drawn.push([t, k]);
+    if (k % 3 === 0) sigs.push({ t, sig: signature(canvas), k });
+  }
+  await new Promise((resolve) => { setTimeout(resolve, 300); });
+  rec.stop();
+  await stopped;
+  const blob = new Blob(chunks, { type: rec.mimeType });
+  const reader = await openFrames(new File([blob], 'rec.mp4', { type: blob.type }), W, H);
+  if (!reader) throw new Error('the recording cannot be decoded');
+  const seen = [];
+  await reader.run(() => true, async (t, picture) => { seen.push({ t, sig: signature(picture), k: numberOf(picture) }); });
+  const origin = alignedOrigin(sigs, seen, origin0);
+  // As if the recorder had said it started 0.2 s later than it did.
+  const late = alignedOrigin(sigs, seen, origin0 + 0.2);
+  // Each signature's frame on the lined up time line: the same picture?
+  const at = (t) => seen.reduce((a, f) => (Math.abs(f.t - t) < Math.abs(a.t - t) ? f : a));
+  const sameFrom = (o) => sigs.filter((s) => at(s.t - o).k === s.k).length;
+  Object.assign(report, {
+    type: rec.mimeType, fragmented: !!reader.track.fragments, drawn: drawn.length, decoded: seen.length,
+    numbers: new Set(seen.map((f) => f.k)).size, sigs: sigs.length, matched: origin.matched, spread: origin.spread,
+    shift: origin.at - origin0, same: sameFrom(origin.at), sameLate: sameFrom(late.at), sameUnaligned: sameFrom(origin0 + 0.2),
+  });
+} catch (e) {
+  report.error = String(e && e.stack || e);
+}
+document.getElementById('report').textContent = JSON.stringify(report);
+</script>
+</body>
+</html>

@@ -1,7 +1,8 @@
 // A video file's frames without playing it: the video track of an MP4 or
 // QuickTime (.mov) file read from its boxes (ISO/IEC 14496-12), its frames
 // decoded with WebCodecs' VideoDecoder as fast as the phone can, each drawn
-// upright (as the <video> element shows it) on a canvas.
+// upright (as the <video> element shows it) on a canvas. Also fragmented
+// MP4 (the samples in moof boxes), as the browser's MediaRecorder writes it.
 //
 // Playing the video and analysing the frames it shows ties the analysis to
 // the clock: a frame that comes while the pose model is busy is missed.
@@ -93,7 +94,9 @@ const int64 = (v, at) => v.getInt32(at) * 2 ** 32 + v.getUint32(at + 4);
 
 // The first video track: { codec, description, codedWidth, codedHeight,
 // turn, samples: [{ offset, size, t (s, presentation), key }] in decoding
-// order }, or null when the file has none this can read.
+// order }, or null when the file has none this can read. In a fragmented
+// file the samples are in its moof boxes (fragmentSamples): then samples is
+// empty and fragments holds what reading them takes.
 export function videoTrack(view, moov) {
   const mvhd = child(view, moov, 'mvhd');
   const movieScale = mvhd ? view.getUint32(mvhd.data + (view.getUint8(mvhd.data) === 1 ? 20 : 12)) : 1;
@@ -110,8 +113,9 @@ export function videoTrack(view, moov) {
     const config = boxes(view, entry.data + 78, entry.end).find((b) => b.type === 'avcC' || b.type === 'hvcC');
     if (!config) continue;
     const table = (type) => child(view, stbl, type);
-    const samples = sampleTable(view, table, scale);
-    if (!samples || !samples.length) continue;
+    const samples = sampleTable(view, table, scale) || [];
+    const mvex = child(view, moov, 'mvex');
+    if (!samples.length && !mvex) continue;
     // The edit list: where the track starts on the movie's time line.
     const elst = path(view, trak, 'edts', 'elst');
     let shift = 0;
@@ -131,6 +135,18 @@ export function videoTrack(view, moov) {
     }
     for (const s of samples) s.t += shift;
     const tkhd = child(view, trak, 'tkhd');
+    let fragments = null;
+    if (!samples.length) {
+      if (!tkhd) continue;
+      const id = view.getUint32(tkhd.data + (view.getUint8(tkhd.data) === 1 ? 20 : 12));
+      const trex = boxes(view, mvex.data, mvex.end).find((b) => b.type === 'trex' && view.getUint32(b.data + 4) === id);
+      fragments = {
+        id, scale, shift,
+        duration: trex ? view.getUint32(trex.data + 12) : 0,
+        size: trex ? view.getUint32(trex.data + 16) : 0,
+        flags: trex ? view.getUint32(trex.data + 20) : 0,
+      };
+    }
     return {
       codec: codecOf(entry.type, view, config),
       description: new Uint8Array(view.buffer, view.byteOffset + config.data, config.end - config.data).slice(),
@@ -138,6 +154,7 @@ export function videoTrack(view, moov) {
       codedHeight: view.getUint16(entry.data + 26),
       turn: tkhd ? turnOf(view, tkhd) : 0,
       samples,
+      fragments,
     };
   }
   return null;
@@ -198,6 +215,58 @@ function sampleTable(view, table, scale) {
   return samples;
 }
 
+// The samples of track f.id in a fragmented file (ISO/IEC 14496-12 8.8):
+// each moof's track fragment (traf) has runs (trun) of samples, their data
+// one after the other from where the run says (in the mdat after it), the
+// sizes, durations and flags given there or by default (tfhd, else the
+// track's trex), the decoding time from tfdt. In decoding order.
+async function fragmentSamples(file, top, f) {
+  const samples = [];
+  let dts = 0;
+  for (const moof of top.filter((b) => b.type === 'moof')) {
+    const view = new DataView(await file.slice(moof.start, moof.end).arrayBuffer());
+    for (const traf of boxes(view, moof.header, view.byteLength).filter((b) => b.type === 'traf')) {
+      const tfhd = child(view, traf, 'tfhd');
+      if (!tfhd || view.getUint32(tfhd.data + 4) !== f.id) continue;
+      const flags = view.getUint32(tfhd.data) & 0xffffff;
+      let at = tfhd.data + 8;
+      // (with neither a base offset nor default-base-is-moof, the first
+      // track fragment's base is the moof too)
+      let base = moof.start;
+      if (flags & 0x1) { base = uint64(view, at); at += 8; }
+      if (flags & 0x2) at += 4;
+      let duration = f.duration; let size = f.size; let sampleFlags = f.flags;
+      if (flags & 0x8) { duration = view.getUint32(at); at += 4; }
+      if (flags & 0x10) { size = view.getUint32(at); at += 4; }
+      if (flags & 0x20) { sampleFlags = view.getUint32(at); at += 4; }
+      const tfdt = child(view, traf, 'tfdt');
+      if (tfdt) dts = view.getUint8(tfdt.data) === 1 ? uint64(view, tfdt.data + 4) : view.getUint32(tfdt.data + 4);
+      let offset = base; // where the next run's data starts, unless it says
+      for (const trun of boxes(view, traf.data, traf.end).filter((b) => b.type === 'trun')) {
+        const signed = view.getUint8(trun.data) === 1;
+        const tf = view.getUint32(trun.data) & 0xffffff;
+        const count = view.getUint32(trun.data + 4);
+        let p = trun.data + 8;
+        if (tf & 0x1) { offset = base + view.getInt32(p); p += 4; }
+        let first = null;
+        if (tf & 0x4) { first = view.getUint32(p); p += 4; }
+        for (let k = 0; k < count; k++) {
+          let d = duration; let s = size; let fl = k === 0 && first !== null ? first : sampleFlags; let cts = 0;
+          if (tf & 0x100) { d = view.getUint32(p); p += 4; }
+          if (tf & 0x200) { s = view.getUint32(p); p += 4; }
+          if (tf & 0x400) { fl = view.getUint32(p); p += 4; }
+          if (tf & 0x800) { cts = signed ? view.getInt32(p) : view.getUint32(p); p += 4; }
+          // sample_is_non_sync_sample: bit 16 of the flags
+          samples.push({ offset, size: s, t: (dts + cts) / f.scale + f.shift, key: !((fl >>> 16) & 1) });
+          offset += s;
+          dts += d;
+        }
+      }
+    }
+  }
+  return samples;
+}
+
 // --- Decoding ----------------------------------------------------------------------
 
 // Frames waiting to be looked at, and chunks to the decoder, at most.
@@ -216,7 +285,8 @@ export async function openFrames(file, width, height) {
   if (!moov || moov.end - moov.start > 64 << 20) return null;
   const view = new DataView(await file.slice(moov.start, moov.end).arrayBuffer());
   const track = videoTrack(view, { data: moov.header, end: view.byteLength });
-  if (!track || !track.samples[0].key) return null;
+  if (track && track.fragments) track.samples = await fragmentSamples(file, top, track.fragments);
+  if (!track || !track.samples.length || !track.samples[0].key) return null;
   const config = {
     codec: track.codec, description: track.description,
     codedWidth: track.codedWidth, codedHeight: track.codedHeight,
@@ -249,10 +319,35 @@ class Frames {
     return this.canvas;
   }
 
-  // Every frame in time order: wants(t) says whether the frame at t seconds
-  // is looked at; if so, await look(t, canvas) (the frame drawn on the
-  // canvas, which the next frame replaces). Resolves when all are done.
-  async run(wants, look) {
+  // The frames' times: the first's to the last's (s).
+  get span() {
+    const ts = this.track.samples.map((s) => s.t);
+    return [Math.min(...ts), Math.max(...ts)];
+  }
+
+  // The samples to decode for frames at times within spans ([from, to] s):
+  // the groups from a key frame to the next (decoding order) that show any
+  // of those times; all of them without spans.
+  feed(spans) {
+    const samples = this.track.samples;
+    if (!spans) return samples.map((_, k) => k);
+    const starts = [];
+    samples.forEach((s, k) => { if (s.key || !k) starts.push(k); });
+    const out = [];
+    starts.forEach((from, g) => {
+      const to = g + 1 < starts.length ? starts[g + 1] : samples.length;
+      let first = Infinity; let last = -Infinity;
+      for (let k = from; k < to; k++) { first = Math.min(first, samples[k].t); last = Math.max(last, samples[k].t); }
+      if (spans.some(([a, b]) => first <= b && last >= a)) for (let k = from; k < to; k++) out.push(k);
+    });
+    return out;
+  }
+
+  // Every frame in time order (with spans, only those of the groups of
+  // frames that show those times: feed): wants(t) says whether the frame at
+  // t seconds is looked at; if so, await look(t, canvas) (the frame drawn on
+  // the canvas, which the next frame replaces). Resolves when all are done.
+  async run(wants, look, spans = null) {
     const frames = [];
     let failed = null;
     let wake = null;
@@ -262,7 +357,8 @@ class Frames {
       error: (err) => { failed = err; nudge(); },
     });
     decoder.configure(this.config);
-    const samples = this.track.samples;
+    const all = this.track.samples;
+    const samples = this.feed(spans).map((k) => all[k]);
     let next = 0;
     let buffer = null; // { start, bytes } read from the file
     let flushed = null;

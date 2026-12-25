@@ -9,17 +9,18 @@ import { ANALYSIS_FPS, LiveAnalyzer } from './core/live.js';
 import { PoseEngine, joinedPeople, peopleOnCourt, torsoCentre, torsoSize } from './core/pose-engine.js';
 import { videoImpacts } from './core/sound.js';
 import { BallFinder, bounces as ballBounces, paths as ballPaths } from './core/ball.js';
-import { NET_PX, NetFrames, loadBallNet } from './core/ball-detector.js';
+import { BG_SAMPLES, NET_PX, NetFrames, loadBallNet } from './core/ball-detector.js';
 import { ballWindows } from './core/ball-path.js';
 import {
   DOUBLES_HALF_WIDTH, HALF_LENGTH, LINES as COURT_LINES, SERVICE_LINE, SINGLES_HALF_WIDTH, WORK_PX as COURT_PX,
   findCourt, invert, project,
 } from './core/court.js';
 import { openFrames } from './core/mp4.js';
+import { ALIGN_S, SIG_EVERY_S, alignedOrigin, merged, signature } from './core/recording.js';
 import { GITHUB_API, checkRepo, parseRepo, uploadFile, uploadPath } from './core/github.js';
 import { Match } from './core/scoring.js';
 
-export const APP_VERSION = '18'; // sw.js VERSION ends with it
+export const APP_VERSION = '19'; // sw.js VERSION ends with it
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -475,9 +476,27 @@ const live = {
   // The court (courtReader), and where each shot's player stood (their
   // ankles in the picture, by `${p}:${t}`).
   court: null, shotFeet: new Map(),
+  // The camera recorded for the ball net after the end (rec, its chunks,
+  // recStart: when it started on the frames' clock, s; recorded: the
+  // recording once stopped early), and what lines the poses found live up
+  // with it: those (poseFrames), small grey pictures of the camera now and
+  // then (sigs), the background's frames (bgs). shown: the shots counted
+  // from the recording, as listed here.
+  rec: null, recChunks: [], recStart: 0, recorded: null, poseFrames: [], sigs: [], bgs: [], bgEvery: 0,
+  lastSig: -Infinity, lastBg: -Infinity, size: null, recomputing: false, summary: '', shown: null,
 };
 // Each player's ankles over this many seconds, for where they hit from.
 const FEET_S = 4;
+// After the end the ball net looks at the camera's recording around the
+// swings found live, and the shots are counted as in a video. Recorded as
+// MP4 at REC_BITS bits a second, at most REC_MAX_S (it is kept in memory).
+const REC_TYPES = ['video/mp4;codecs=avc1', 'video/mp4'];
+const REC_BITS = 3e6;
+const REC_MAX_S = 15 * 60;
+// (The recording's time line is lined up with the poses' as core/recording.js says.)
+// The ball net's background frames: one every BG_EVERY_S at first, half as
+// often whenever 2 * BG_SAMPLES are kept.
+const BG_EVERY_S = 2;
 
 async function startLive() {
   $('live-error').hidden = true;
@@ -521,6 +540,11 @@ async function startLive() {
     id: `live-${Date.now()}`, kind: 'live', name: '即時分析', date: new Date().toISOString(), shots: [], view: null, players: 0,
   };
   live.started = performance.now();
+  live.size = { w: cam.videoWidth, h: cam.videoHeight };
+  live.shown = null;
+  $('live-progress').hidden = true;
+  $('live-video').hidden = true;
+  startRecording();
   $('live-start').hidden = true;
   $('live-start').disabled = false;
   $('live-stop').hidden = false;
@@ -530,6 +554,73 @@ async function startLive() {
   renderHud($('live-hud'), []);
   keepAwake(true);
   requestFrame(cam, onLiveFrame);
+}
+
+// The camera recorded, when the ball is looked for and the browser records
+// MP4 (live.rec).
+function startRecording() {
+  live.rec = null; live.recChunks = []; live.recorded = null;
+  live.poseFrames = []; live.sigs = []; live.bgs = []; live.bgEvery = BG_EVERY_S;
+  live.lastSig = -Infinity; live.lastBg = -Infinity;
+  if (!settings.ball || typeof MediaRecorder === 'undefined' || !live.stream) return;
+  const type = REC_TYPES.find((t) => MediaRecorder.isTypeSupported(t));
+  if (!type) return;
+  try {
+    const rec = new MediaRecorder(live.stream, { mimeType: type, videoBitsPerSecond: REC_BITS });
+    const chunks = [];
+    live.recChunks = chunks;
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    live.recStart = performance.now() / 1000;
+    rec.onstart = () => { live.recStart = performance.now() / 1000; };
+    rec.start(1000);
+    live.rec = rec;
+  } catch (err) {
+    console.warn('recording:', err);
+  }
+}
+
+// The recording (a Blob, or null): it stops.
+function stopRecording() {
+  const rec = live.rec;
+  live.rec = null;
+  if (!rec) return Promise.resolve(null);
+  const chunks = live.recChunks;
+  return new Promise((resolve) => {
+    const done = () => resolve(chunks.length ? new Blob(chunks, { type: rec.mimeType || 'video/mp4' }) : null);
+    rec.onstop = done;
+    rec.onerror = () => resolve(null);
+    try {
+      if (rec.state === 'inactive') done();
+      else rec.stop();
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+// What the ball net's look after the end needs of this frame (t: the
+// frames' clock, s): the poses, now and then a small grey picture and a
+// background frame (at the net's size).
+function keepForBall(cam, t, found) {
+  live.poseFrames.push({ t, people: found.map((q) => ({ number: q.number, pts: q.joints, world: q.world, points: q.points })) });
+  if (t - live.lastSig >= SIG_EVERY_S) {
+    live.lastSig = t;
+    live.sigs.push({ t, sig: signature(cam) });
+  }
+  if (t - live.lastBg >= live.bgEvery) {
+    live.lastBg = t;
+    const k = NET_PX / Math.max(live.size.w, live.size.h);
+    const picture = document.createElement('canvas');
+    picture.width = Math.round(live.size.w * k);
+    picture.height = Math.round(live.size.h * k);
+    picture.getContext('2d').drawImage(cam, 0, 0, picture.width, picture.height);
+    live.bgs.push({ t, picture });
+    if (live.bgs.length >= 2 * BG_SAMPLES) {
+      live.bgs = live.bgs.filter((_, i) => i % 2 === 0);
+      live.bgEvery *= 2;
+    }
+  }
+  if (t - live.recStart > REC_MAX_S) live.recorded = stopRecording();
 }
 
 function requestFrame(video, fn) {
@@ -565,6 +656,7 @@ function onLiveFrame(now) {
   live.frames++;
   if (found.length) live.found++;
   live.last = found;
+  if (live.rec) keepForBall(cam, t, found);
   const people = new Set(live.engine.tracker ? live.engine.tracker.confirmed() : []);
   for (const person of found) if (people.has(person.number)) livePlayer(person.number);
   for (const [number, entry] of live.players) {
@@ -676,6 +768,8 @@ function stopLive() {
   live.running = false;
   const end = performance.now() / 1000;
   for (const entry of live.players.values()) entry.analyzer.finish(end);
+  const recorded = live.rec ? stopRecording() : live.recorded;
+  live.recorded = null;
   stopStream();
   keepAwake(false);
   $('live-stop').hidden = true;
@@ -693,11 +787,181 @@ function stopLive() {
   $('live-summary').hidden = false;
   const found = `找到人的畫面 ${Math.round(100 * s.detected)}%`;
   const people = s.players > 1 ? `共 ${s.players} 人：${playerCounts(s.shots, s.players)}` : '';
-  renderSummary($('live-summary'), s.shots, [people, s.view, found].filter(Boolean).join('；'));
+  live.summary = [people, s.view, found].filter(Boolean).join('；');
+  renderSummary($('live-summary'), s.shots, live.summary);
   renderLiveShots();
-  reportTest({ mode: 'live', frames: live.frames, found: live.found, delegate: live.engine.delegate,
-    view: s.view, players: s.players, shots: s.shots });
+  const report = { mode: 'live', frames: live.frames, found: live.found, delegate: live.engine.delegate,
+    view: s.view, players: s.players, shots: s.shots };
+  if (recorded) recomputeLive(recorded, report);
+  else reportTest(report);
 }
+
+// After the end: the recording looked at as a video would be, with the poses
+// found live (lined up with it: alignedOrigin), the ball net around their
+// swings, and the shots counted as in a video; shown here and in the video
+// tab (with the recording). Until then, or if that fails, the live shots stay.
+async function recomputeLive(recorded, report) {
+  const before = live.session;
+  const show = (fraction, text) => {
+    $('live-progress').hidden = false;
+    $('live-bar').value = fraction;
+    $('live-progress-text').textContent = text;
+  };
+  live.recomputing = true;
+  $('live-start').disabled = true;
+  keepAwake(true);
+  show(0, '用找球模型重算中…');
+  try {
+    const blob = await recorded;
+    if (!blob) throw new Error('沒有錄到影片');
+    show(0, '載入找球模型…');
+    const net = await getBallNet();
+    if (!net) throw new Error('找球模型在這個瀏覽器不能執行');
+    const { w, h } = live.size;
+    const stamp = before.date.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+    const file = new File([blob], `live-${stamp}.mp4`, { type: blob.type || 'video/mp4' });
+    show(0, '讀取錄影…');
+    const reader = await openFrames(file, w, h);
+    if (!reader) throw new Error('讀不了錄下來的影片');
+    const got = await liveWithBall(reader, net, show);
+    await showRecording(file, got, before);
+    const s = vid.session;
+    const said = before.shots.filter((x) => (x.fixed || x.key) !== NOT_A_SHOT).length;
+    s.duration_s = before.duration_s;
+    s.liveNote = `即時報了 ${said} 拍；結束後用錄影和找球模型重算，以這裡為準`;
+    if (got.later) s.liveNote += `（錄影只留前 ${Math.round(REC_MAX_S / 60)} 分鐘，之後即時報的 ${got.later} 拍沒有算在這裡）`;
+    saveSession(s);
+    live.session = s;
+    live.shown = { session: s, shots: vid.shots };
+    renderLiveRecomputed();
+    Object.assign(report, {
+      shots: s.shots, liveShots: before.shots, players: s.players, ball: vid.players.length ? vid.players[0].result.ball : null,
+      timing: vid.timing, analysis: params.has('dump') ? analysisData() : undefined,
+    });
+  } catch (err) {
+    console.warn('recomputing with the ball:', err);
+    const why = err && err.message ? err.message : String(err);
+    renderSummary($('live-summary'), before.shots, [live.summary, `沒有用找球模型重算（${why}），以上是即時的結果`].filter(Boolean).join('；'));
+    report.recompute = { error: why };
+  } finally {
+    live.recomputing = false;
+    $('live-progress').hidden = true;
+    $('live-start').disabled = false;
+    keepAwake(false);
+    reportTest(report);
+  }
+}
+
+// The recording (reader: core/mp4.js) looked at with the ball net: { people
+// ({ number, seq, found }), frames (the live poses on the recording's time
+// line), balls, hits, tracks, courts, fps, duration, timing, later (live
+// shots after the recording, when it stopped early) }.
+async function liveWithBall(reader, net, show) {
+  const { w, h } = live.size;
+  const times = reader.track.samples.map((x) => x.t).sort((a, b) => a - b);
+  const gaps = times.slice(1).map((t, i) => t - times[i]).filter((d) => d > 1e-4).sort((a, b) => a - b);
+  const dt = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 1 / ANALYSIS_FPS;
+  const fps = Math.max(10, Math.round(100 / Math.max(1 / ANALYSIS_FPS, Math.min(0.1, dt))) / 100);
+  const duration = times[times.length - 1] + dt;
+  const poseTimes = live.poseFrames.map((f) => f.t);
+  const poseGaps = poseTimes.slice(1).map((t, i) => t - poseTimes[i]).sort((a, b) => a - b);
+  const poseInterval = poseGaps.length ? poseGaps[Math.floor(poseGaps.length / 2)] : 1 / POSE_FPS;
+  const on = (origin) => live.poseFrames.map((f) => ({ t: f.t - origin, people: f.people }))
+    .filter((f) => f.t >= 0 && f.t <= duration);
+  // The swings, on the time line as the recorder said it started, and the
+  // ball looked for around them (ALIGN_S wider: lined up after).
+  let frames = on(live.recStart);
+  const numbers = peopleIn(frames, live.engine, poseInterval);
+  const cfg = analysisConfig();
+  const swings = analyzePeople(peopleSeqs(frames, numbers, fps, w, h, duration).map((q) => q.seq), cfg, {})
+    .results.map((r) => r.shots.map((x) => x.time_s));
+  // (tests: &allball, all of it)
+  const windows = params.has('allball') ? [[0, duration]]
+    : merged(ballWindows(swings).map(([a, b]) => [Math.max(0, a - ALIGN_S), b + ALIGN_S]));
+  const netFrames = net.frames(w, h);
+  const bgs = live.bgs.map((b) => ({ t: b.t - live.recStart, picture: b.picture }));
+  const used = new Set();
+  for (const t of NetFrames.backgroundTimes(duration)) {
+    let best = null;
+    for (const b of bgs) if (!best || Math.abs(b.t - t) < Math.abs(best.t - t)) best = b;
+    if (best && !used.has(best)) { used.add(best); netFrames.addBackground(best.picture); }
+  }
+  const seen = [];
+  const clock = performance.now();
+  const balls = await netBalls(reader, netFrames, windows, show, (t, picture) => seen.push({ t, sig: signature(picture) }));
+  if (!balls) throw new Error('找球模型執行失敗');
+  const origin = alignedOrigin(live.sigs, seen, live.recStart);
+  frames = on(origin.at);
+  const people = peopleSeqs(frames, numbers, fps, w, h, duration);
+  const courts = steadyCourts(live.court ? live.court.courts.map((c) => ({ ...c, t: c.t + live.t0 - origin.at }))
+    .filter((c) => c.t >= 0 && c.t <= duration) : [], w, h);
+  const { results, hits, tracks } = analyzePeople(people.map((q) => q.seq), cfg, { balls, ballNet: true });
+  const later = live.session.shots.filter((x) => x.t + live.t0 - origin.at > duration && (x.fixed || x.key) !== NOT_A_SHOT).length;
+  return {
+    people, results, frames, balls, hits, tracks, courts, fps, duration, later,
+    timing: {
+      how: 'live', duration, totalMs: performance.now() - clock,
+      ball: {
+        how: net.how, px: NET_PX, frames: netFrames.runs, ms: netFrames.runs ? Math.round(netFrames.ms / netFrames.runs) : 0,
+        slowest: Math.round(netFrames.slowest), seconds: Math.round(performance.now() - clock) / 1000,
+      },
+      // how far the recording's start was from where the recorder said
+      align: { matched: origin.matched, spread: origin.spread, shift: Math.round((origin.at - live.recStart) * 1000) / 1000 },
+    },
+  };
+}
+
+// The recording in the video tab, with what liveWithBall found (as a video
+// analysed there), saved as the live session (before: its id and date).
+async function showRecording(file, got, before) {
+  const player = $('player');
+  if (vid.url) URL.revokeObjectURL(vid.url);
+  vid.url = URL.createObjectURL(file);
+  player.src = vid.url;
+  player.muted = true;
+  player.controls = false;
+  const shows = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), 5000);
+    player.onloadedmetadata = () => { clearTimeout(timer); resolve(true); };
+    player.onerror = () => { clearTimeout(timer); resolve(false); };
+  });
+  $('video-error').hidden = true;
+  $('video-progress').hidden = true;
+  $('video-stage').hidden = !shows;
+  const { w, h } = live.size;
+  vid.timing = got.timing;
+  vid.analysed = { w, h, fps: got.fps, duration: got.duration, frames: got.frames, balls: got.balls, hits: got.hits,
+    ballNet: true, tracks: got.tracks || [], courts: got.courts, bounces: [] };
+  const players = got.people.map((q, k) => ({ p: k + 1, number: q.number, result: got.results[k], found: q.found }));
+  showVideoResult(`即時分析 ${file.name.replace(/^live-|\.mp4$/g, '')}`, players, got.frames,
+    { id: before.id, kind: 'live', date: before.date }, false);
+}
+
+// The live tab with the shots counted from the recording (live.shown: the
+// video tab's rows, so a correction here shows there too); a row opens the
+// recording at that shot.
+function renderLiveRecomputed() {
+  const mine = live.shown;
+  if (!mine) return;
+  const s = mine.session;
+  const here = vid.session === s;
+  const notes = [s.people, s.players > 1 ? playerCounts(s.shots, s.players) : '', s.view, s.ball, s.liveNote];
+  $('live-summary').hidden = false;
+  renderSummary($('live-summary'), s.shots, notes.filter(Boolean).join('；'), (s.back || []).length);
+  const rows = mine.shots.map((x) => [x.t, shotRow(x, {
+    players: s.players,
+    onFix: () => {
+      if (vid.session === s) syncShots({ list: true });
+      else { s.shots = mine.shots.map(({ shot, ...rest }) => rest); saveSession(s); renderLiveRecomputed(); }
+    },
+    onClick: here ? () => { showTab('video'); jumpToShot(x); } : null,
+  })]);
+  for (const t of s.back || []) rows.push([t, opponentRow(t)]);
+  rows.sort((a, b) => b[0] - a[0]);
+  $('live-shots').replaceChildren(...rows.map(([, li]) => li));
+  $('live-video').hidden = !here;
+}
+$('live-video').addEventListener('click', () => showTab('video'));
 
 // "球員1：12 拍、球員2：8 拍"
 function playerCounts(shots, players) {
@@ -1014,14 +1278,7 @@ async function analyzeVideoFile(file) {
     // were trained (filled in between the frames with poses).
     const fps = Math.max(10, Math.round(100 / frameInterval) / 100);
     const impacts = await heard;
-    const people = peopleIn(frames, engine, poseInterval).map((number) => {
-      const own = frames.map((f) => {
-        const q = f.people.find((x) => x.number === number);
-        return { t: f.t, pts: q ? q.pts : null, world: q ? q.world : null };
-      });
-      const found = frames.length ? own.filter((f) => f.pts).length / frames.length : 0;
-      return { number, seq: resample(own, fps, w, h, 0, player.duration), found };
-    });
+    const people = peopleSeqs(frames, peopleIn(frames, engine, poseInterval), fps, w, h, player.duration);
     // The shots are counted from the ball when it was seen sent away often
     // enough, else from the motion (only one person hitting at a time). With
     // the ball net: the ball looked for around the swings the motion found
@@ -1042,7 +1299,7 @@ async function analyzeVideoFile(file) {
     const { results, hits, tracks } = analyzePeople(seqs, analysisConfig(), { impacts, balls, ballNet: ballNet && !!balls });
     const players = people.map((q, k) => ({ p: k + 1, number: q.number, result: results[k], found: q.found }));
     vid.analysed = { w, h, fps, duration: player.duration, frames, balls, hits, ballNet: ballNet && !!balls,
-      tracks: !balls ? [] : ballNet ? tracks : shownPaths(ballPaths(balls, seqs), hits),
+      tracks: !balls ? [] : ballNet ? tracks || [] : shownPaths(ballPaths(balls, seqs), hits),
       courts: steadyCourts(courts, w, h), bounces: [] };
     showVideoResult(file.name, players, frames);
     return { players, frames };
@@ -1082,6 +1339,20 @@ function peopleIn(frames, engine, dt) {
     }
   }
   return peopleOnCourt([...sizes.entries()].map(([number, xs]) => ({ number, frames: xs.length, sizes: xs })), dt);
+}
+
+// Each person's poses (numbers: whose, peopleIn) on a grid of fps a second
+// from 0 to duration (filled in between the frames with poses), and the
+// share of the frames they were found in: [{ number, seq, found }].
+function peopleSeqs(frames, numbers, fps, w, h, duration) {
+  return numbers.map((number) => {
+    const own = frames.map((f) => {
+      const q = f.people.find((x) => x.number === number);
+      return { t: f.t, pts: q ? q.pts : null, world: q ? q.world : null };
+    });
+    const found = frames.length ? own.filter((f) => f.pts).length / frames.length : 0;
+    return { number, seq: resample(own, fps, w, h, 0, duration), found };
+  });
 }
 
 function seekTo(player, t) {
@@ -1199,10 +1470,16 @@ function background(netFrames, duration) {
   };
 }
 
+const videoProgress = (fraction, text) => {
+  $('video-bar').value = fraction;
+  $('video-progress-text').textContent = text;
+};
+
 // The ball net on the frames (ANALYSIS_FPS a second) in the windows ([from,
-// to] s, in time order), decoded again (reader: core/mp4.js): the ball frames,
-// or null if that failed.
-async function netBalls(reader, netFrames, windows) {
+// to] s, in time order), decoded again (reader: core/mp4.js; only the groups
+// of frames that show them): the ball frames, or null if that failed.
+// show(fraction, text): how far it is; seen(t, picture): each frame looked at.
+async function netBalls(reader, netFrames, windows, show = videoProgress, seen = null) {
   if (!windows.length) return [];
   const total = windows.reduce((a, [x, y]) => a + (y - x), 0) || 1;
   let w = 0;
@@ -1213,21 +1490,22 @@ async function netBalls(reader, netFrames, windows) {
     while (w < windows.length && t > windows[w][1]) { covered += windows[w][1] - windows[w][0]; w++; }
     return w < windows.length && t >= windows[w][0];
   };
-  $('video-progress-text').textContent = '找球中…';
+  show(0, '找球中…');
   try {
     await reader.run(
       (t) => inside(t) && t - last >= 0.9 / ANALYSIS_FPS,
       async (t, picture) => {
         last = t;
         await netFrames.add(t, picture);
+        if (seen) seen(t, picture);
         if (performance.now() - breath > 200) {
           const fraction = Math.min(1, (covered + Math.max(0, t - windows[w][0])) / total);
-          $('video-bar').value = fraction;
-          $('video-progress-text').textContent = `找球中… ${Math.round(100 * fraction)}%`;
+          show(fraction, `找球中… ${Math.round(100 * fraction)}%`);
           await pause(0);
           breath = performance.now();
         }
       },
+      windows,
     );
     return await netFrames.finish();
   } catch (err) {
@@ -1521,9 +1799,11 @@ function ballNote(check, timing = null) {
   return `影片裡看不清楚球（只看到球被打出去 ${check.hits} 次，動作找到 ${check.swings} 次揮拍），只用動作判斷`;
 }
 
-const notesOf = (s) => [s.people, s.view, s.ball, s.sound].filter(Boolean).join('；');
+const notesOf = (s) => [s.people, s.view, s.ball, s.sound, s.liveNote].filter(Boolean).join('；');
 
-function showVideoResult(name, players, frames) {
+// own: the session's id, kind and date when it is not a new video's (a live
+// session's recording); report: whether a test hears of it.
+function showVideoResult(name, players, frames, own = null, report = true) {
   vid.players = players;
   vid.filter = 0;
   vid.hudKey = '';
@@ -1538,6 +1818,7 @@ function showVideoResult(name, players, frames) {
     ball: ballNote(main && main.ball, vid.timing && vid.timing.ball),
     shots: vid.shots.map(({ shot, ...rest }) => rest),
     back: (main && main.ball && main.ball.used && main.ball.back) || [],
+    ...(own || {}),
   };
   // Where the ball bounced on the court found (not near the shots).
   const a = vid.analysed;
@@ -1564,6 +1845,7 @@ function showVideoResult(name, players, frames) {
   renderVideoSummary();
   renderAccuracy();
   $('video-labels-status').hidden = true;
+  if (!report) return;
   reportTest({ mode: 'video', frames: frames.length, found: frames.filter((f) => f.people.length).length,
     players: players.map((pl) => ({ p: pl.p, found: pl.found, shots: pl.result.shots.length })), timing: vid.timing,
     view: vid.session.view, sound: main && main.sound, ball: main && main.ball, shots: vid.session.shots,
@@ -1608,8 +1890,15 @@ function jumpToShot(s) {
   player.play();
 }
 
+// The video's length (s): as the element says, else as analysed (a recording
+// whose length the element does not know).
+function videoDuration() {
+  const d = $('player').duration;
+  return Number.isFinite(d) && d > 0 ? d : (vid.analysed ? vid.analysed.duration : 0);
+}
+
 function renderVideoMarks() {
-  const duration = $('player').duration;
+  const duration = videoDuration() || 1;
   const back = (vid.session.back || []).map((t) => {
     const b = document.createElement('button');
     b.type = 'button';
@@ -1693,6 +1982,7 @@ function syncShots({ list = true } = {}) {
   if (list) renderVideoShots(); else renderVideoMarks();
   renderVideoSummary();
   renderAccuracy();
+  if (live.shown && live.shown.session === vid.session) renderLiveRecomputed();
 }
 
 // A shot the app missed, added by the user at t: whose (p) and what (key).
@@ -2025,9 +2315,10 @@ function drawVideo() {
       for (const b of $('video-marks').children) b.classList.toggle('current', Number(b.dataset.index) === active);
     }
     if (vid.hudLast) vid.hudLast.t = player.currentTime;
-    if (!vid.seeking && player.duration) $('video-seek').value = String(Math.round((1000 * player.currentTime) / player.duration));
+    const duration = videoDuration();
+    if (!vid.seeking && duration) $('video-seek').value = String(Math.round((1000 * player.currentTime) / duration));
     $('video-play').textContent = player.paused ? '▶ 播放' : '❚❚ 暫停';
-    $('video-clock').textContent = `${player.currentTime.toFixed(1)} / ${fmt(player.duration, 1)} s`;
+    $('video-clock').textContent = `${player.currentTime.toFixed(1)} / ${fmt(duration, 1)} s`;
   }
   requestAnimationFrame(drawVideo);
 }
@@ -2061,7 +2352,7 @@ $('video-rate').addEventListener('change', () => { $('player').playbackRate = Nu
 $('video-seek').addEventListener('input', () => {
   const player = $('player');
   if (!vid.seeking) { vid.seeking = true; vid.wasPlaying = !player.paused; player.pause(); }
-  if (player.duration) player.currentTime = (Number($('video-seek').value) / 1000) * player.duration;
+  if (videoDuration()) player.currentTime = (Number($('video-seek').value) / 1000) * videoDuration();
 });
 $('video-seek').addEventListener('change', () => {
   vid.seeking = false;
@@ -2402,14 +2693,16 @@ if ('serviceWorker' in navigator && location.protocol === 'https:' && !params.ha
     const before = controller;
     controller = navigator.serviceWorker.controller;
     if (!before) return;
-    if (live.running || !$('video-progress').hidden || vid.session) $('update').hidden = false;
+    if (live.running || live.recomputing || !$('video-progress').hidden || vid.session) $('update').hidden = false;
     else location.reload();
   });
 }
 $('update').addEventListener('click', () => location.reload());
 
 // For automated tests: ?video=<url> analyses that video, ?live=<seconds>
-// runs the camera for that long; the result goes to #test-report.
+// runs the camera for that long (&allball: the ball looked for in all the
+// recording after, not only around the swings); the result goes to
+// #test-report.
 function reportTest(data) {
   if (!params.has('video') && !params.has('live')) return;
   $('test-report').textContent = JSON.stringify(data);
@@ -2452,4 +2745,4 @@ if (params.has('test')) {
 } else if (location.hash.length > 1) {
   showTab(location.hash.slice(1));
 }
-window.addEventListener('error', (e) => reportTest({ error: String(e.message) }));
+window.addEventListener('error', (e) => reportTest({ error: `${e.message} (${String(e.filename).split('/').pop()}:${e.lineno})` }));

@@ -1290,7 +1290,7 @@ export function analyzePeople(people, cfg = DEFAULT_CONFIG, options = {}) {
   const far = farSide(people.map(usualPlace));
   const byMotion = people.map((seq, k) => analyze(seq, cfg, { ...rest, hits: null, far: far[k] }));
   if (!balls || !cfg.use_ball) return { results: oneHit(byMotion, cfg), hits: null };
-  if (ballNet) return byBallPath(people, cfg, rest, far, byMotion, balls);
+  if (ballNet && people.length) return byBallPath(people, cfg, rest, far, byMotion, balls);
   const mine = byMotion.map((r) => r.shots.map((s) => s.time_s));
   const rally = new Rally(balls, people);
   const { hits: found, withSwing } = countedHits(rally.hits(), mine, cfg);

@@ -39,8 +39,15 @@
     <p class="tip" id="live-tip">
       手機橫放、固定好（三腳架或夾在圍網上），讓你的全身都在畫面裡。後方、前方、斜角或側面都可以，
       高處往下拍也會自動校正視角。場上最多 4 人會分別分析（雙打也可以）。第一次使用要下載約 20 MB 的模型，之後可離線使用。
+      打球時即時報拍數，同時錄影；按「結束」後用找球模型把錄影重算一次（等待時間約是對打時間的 3–4 倍），結果比即時的準。
     </p>
+    <div class="card" id="live-progress" hidden>
+      <div id="live-progress-text">用找球模型重算中…</div>
+      <progress id="live-bar" max="1" value="0"></progress>
+      <p class="tip">重算時請停留在這個畫面。</p>
+    </div>
     <div class="card" id="live-summary" hidden></div>
+    <div class="row"><button id="live-video" hidden>▶ 看錄影和每一拍（影片分析頁）</button></div>
     <ol class="shot-list" id="live-shots"></ol>
   </section>
 

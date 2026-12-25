@@ -338,6 +338,16 @@ async function checkVideos(videos) {
     const got = [];
     await reader.run(() => true, async (t, canvas) => { got.push([t, spotOf(canvas)]); });
     if (got.length !== v.frames.length) failures.push({ url: v.url, frames: got.length, want: v.frames.length });
+    // Only the frames around a time: those decoded the same, fewer of them.
+    const some = [];
+    await reader.run(() => true, async (t, canvas) => { some.push([t, spotOf(canvas)]); }, [[0.4, 0.45]]);
+    results[results.length - 1].spanFrames = some.length;
+    const inside = got.filter(([t]) => t >= 0.4 - 1e-3 && t <= 0.45 + 1e-3);
+    if (!inside.length || inside.some(([t]) => !some.some(([u]) => Math.abs(u - t) < 1e-3))) failures.push({ url: v.url, spans: some.map(([t]) => t) });
+    for (const [t, spot] of some) {
+      const same = got.find(([u]) => Math.abs(u - t) < 1e-3);
+      if (!same || far(spot, same[1])) failures.push({ url: v.url, t, spanSpot: spot, full: same && same[1] });
+    }
     got.forEach(([t, spot], k) => {
       const want = v.frames[k];
       if (want && (Math.abs(t - want.t) > 0.002 || far(spot, want.spot))) failures.push({ url: v.url, k, t, spot, want });

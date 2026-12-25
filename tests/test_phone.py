@@ -946,17 +946,23 @@ def _video_files(workdir: Path) -> list[dict]:
     h264 = ["-c:v", "libx264", "-crf", "8", "-bf", "2", "-g", "10", "-pix_fmt", "yuv420p"]
     hevc = ["-c:v", "libx265", "-crf", "8", "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
             "-x265-params", "log-level=error"]  # fmt: skip
-    # (name, encoder, counter-clockwise turn, the turn shown clockwise)
-    made = [("plain.mp4", h264, 0), ("plain.mov", h264, 0), ("upright.mov", h264, 90),
-            ("upside.mp4", h264, 180), ("left.mp4", h264, 270), ("hevc.mov", hevc, 90)]  # fmt: skip
+    # Fragmented MP4 (as MediaRecorder writes it, from a real-time encoder: no
+    # B-frames): data offsets from each moof, or given in full.
+    live = ["-c:v", "libx264", "-crf", "8", "-bf", "0", "-g", "10", "-pix_fmt", "yuv420p"]
+    frag = ["-movflags", "frag_keyframe+empty_moov+default_base_moof"]
+    frag_offsets = ["-movflags", "frag_keyframe+empty_moov"]
+    # (name, encoder, counter-clockwise turn, how the file is written)
+    made = [("plain.mp4", h264, 0, []), ("plain.mov", h264, 0, []), ("upright.mov", h264, 90, []),
+            ("upside.mp4", h264, 180, []), ("left.mp4", h264, 270, []), ("hevc.mov", hevc, 90, []),
+            ("frag.mp4", live, 0, frag), ("frag-offsets.mp4", live, 90, frag_offsets)]  # fmt: skip
     out = []
-    for name, codec, ccw in made:
+    for name, codec, ccw, mux in made:
         flat = workdir / f"flat-{name}"
         subprocess.run(["ffmpeg", "-v", "error", "-y", *source, *codec, str(flat)], check=True)
         path = workdir / name
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-display_rotation:v:0", str(ccw), "-i", str(flat),
-             "-c", "copy", str(path)],
+             "-c", "copy", *mux, str(path)],
             check=True,
         )  # fmt: skip
         cw = (360 - ccw) % 360
@@ -988,6 +994,8 @@ def test_phone_decodes_video_files(tmp_path):
     assert len(report["videos"]) == len(videos)
     assert all(r["decoded"] for r in report["videos"] if "hevc" not in r["url"])
     assert {r["turn"] for r in report["videos"] if r["decoded"]} >= {0, 90, 180, 270}
+    # Around 0.4 s: one group of frames from a key frame (every 10th) to the next.
+    assert all(r["spanFrames"] <= 10 for r in report["videos"] if r["decoded"])
 
 
 def _scoring_cases() -> list[dict]:

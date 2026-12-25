@@ -6,12 +6,12 @@
 // first use, then served from the phone (they are large and their URLs are
 // versioned).
 
-const VERSION = 'tennis-phone-v18'; // app.js APP_VERSION is the number
+const VERSION = 'tennis-phone-v19'; // app.js APP_VERSION is the number
 const APP_FILES = [
   './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest',
   'core/analysis.js', 'core/learned-model.js', 'core/live.js', 'core/pose-engine.js', 'core/scoring.js',
   'core/sound.js', 'core/ball.js', 'core/ball-net.js', 'core/ball-worker.js', 'core/court.js',
-  'core/court-worker.js', 'core/mp4.js', 'core/github.js', 'core/ball-path.js', 'core/ball-detector.js',
+  'core/court-worker.js', 'core/mp4.js', 'core/recording.js', 'core/github.js', 'core/ball-path.js', 'core/ball-detector.js',
   'core/ball-net.onnx', 'core/ball-net-f16.onnx',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
